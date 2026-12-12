@@ -27,6 +27,8 @@ import java.io.ByteArrayOutputStream
 import java.lang.reflect.Field
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicLong
 import org.videolan.libvlc.LibVLC
 import org.videolan.libvlc.Media
 import org.videolan.libvlc.MediaPlayer
@@ -78,7 +80,28 @@ internal class VlcPlayerPlatformView(
     /// Not fixed for the life of the view: a new source gets a fresh one, and
     /// the one it replaces is released off the main thread - see
     /// [replacePlayer] for why that is the only safe way to leave a stream.
+    @Volatile
     private var mediaPlayer = MediaPlayer(libVLC)
+
+    /// Tracks retired players currently stopping/releasing on [releaser] with a
+    /// hard cap so stalled streams cannot exhaust OS threads, RAM, or decoders.
+    private val retiredRegistry = VlcRetiredPlayerRegistry()
+
+    /// Generation ID of the currently active [mediaPlayer]. Guarded by
+    /// [commandExecutor] tasks, [PlayerEvents], and [snapshotCache] so stale
+    /// callbacks or commands for a retired player are skipped immediately.
+    private val activeGeneration = AtomicLong(retiredRegistry.currentGeneration())
+
+    /// Thread-safe cache of libVLC player properties so [sendSnapshot] never
+    /// performs synchronous JNI reads on the Android main thread.
+    private val snapshotCache = VlcSnapshotCache(activeGeneration.get())
+
+    /// Per-view serial executor for libVLC control commands and background
+    /// property refreshes that would otherwise take libVLC's input lock on the
+    /// main thread.
+    private val commandExecutor: ExecutorService = Executors.newSingleThreadExecutor { job ->
+        Thread(job, "vlc-cmd-$viewIdentifier").apply { isDaemon = true }
+    }
 
     /// What [setSource] last loaded, so [stop] can leave it loaded on the
     /// player that replaces the stopped one, as libVLC's own stop does.
@@ -147,7 +170,7 @@ internal class VlcPlayerPlatformView(
     private val videoLayoutListener = IVLCVout.OnNewVideoLayoutListener {
         vout, width, height, visibleWidth, visibleHeight, _, _ ->
         // A replaced player's last word on its layout is not this picture.
-        if (vout !== mediaPlayer.vlcVout) return@OnNewVideoLayoutListener
+        if (disposed || vout !== mediaPlayer.vlcVout) return@OnNewVideoLayoutListener
         onNewVideoLayout(
             if (visibleWidth > 0) visibleWidth else width,
             if (visibleHeight > 0) visibleHeight else height,
@@ -196,7 +219,7 @@ internal class VlcPlayerPlatformView(
         }
 
         override fun onAudioFocusDuck() {
-            if (disposed || !mediaPlayer.isPlaying) {
+            if (disposed || !snapshotCache.read().isPlaying) {
                 return
             }
             // Ducking beats pausing for a navigation prompt: the film keeps
@@ -248,6 +271,7 @@ internal class VlcPlayerPlatformView(
     private var viewsAttached = false
     private var detachingViews = false
     private var attachViewsPosted = false
+    @Volatile
     private var disposed = false
 
     /// The decision a keepPicture reopen's hold follows; see [VlcPictureHold].
@@ -293,7 +317,7 @@ internal class VlcPlayerPlatformView(
             }
             is VlcRenderTarget.Texture -> target.producer.setCallback(surfaceCallback)
         }
-        connect(mediaPlayer)
+        connect(mediaPlayer, activeGeneration.get())
         // The view target waits for its layout to reach a window; the texture's
         // surface exists now, and Dart's setSource follows create on the very
         // next message, so the vout has to be in place before that lands.
@@ -331,7 +355,14 @@ internal class VlcPlayerPlatformView(
             // A player that has had a source gets replaced rather than handed
             // the next one - see replacePlayer.
             if (lastSource != null) {
-                replacePlayer()
+                if (!replacePlayer()) {
+                    result.error(
+                        ERROR_PLAYER_BUSY,
+                        "Previous player teardown is still in progress",
+                        null,
+                    )
+                    return
+                }
             }
             // HTTP headers are translated to libVLC options in Dart
             // (vlc_http_headers.dart). libVLC 3.x can transmit only
@@ -347,8 +378,9 @@ internal class VlcPlayerPlatformView(
             updateState(STATE_OPENING)
             if (autoPlay && requestAudioFocusToPlay()) {
                 val player = mediaPlayer
+                val gen = activeGeneration.get()
                 playRequests.request {
-                    if (disposed || player !== mediaPlayer) return@request
+                    if (disposed || player !== mediaPlayer || gen != activeGeneration.get()) return@request
                     surfaceWait.playAsked(
                         surfaceReady = surfacesReady || target !is VlcRenderTarget.VideoLayout,
                     )
@@ -370,6 +402,9 @@ internal class VlcPlayerPlatformView(
         source.mediaOptions.forEach { option ->
             media.addOption(option)
         }
+        if (source.mediaOptions.none { it.contains("ipv4-timeout") }) {
+            media.addOption(":ipv4-timeout=10000")
+        }
         if (source.startPosition > 0L) {
             media.addOption(":start-time=${source.startPosition / 1000.0}")
         }
@@ -378,8 +413,8 @@ internal class VlcPlayerPlatformView(
     }
 
     /// Wires [player]'s events and surface callbacks to this view.
-    private fun connect(player: MediaPlayer) {
-        player.setEventListener(PlayerEvents(player))
+    private fun connect(player: MediaPlayer, generation: Long) {
+        player.setEventListener(PlayerEvents(player, generation))
         player.vlcVout.addCallback(voutCallback)
     }
 
@@ -400,9 +435,20 @@ internal class VlcPlayerPlatformView(
     /// old one, so the next source starts at once, whatever the old one is
     /// stuck in. The settings the host made on the player, which libVLC
     /// keeps per player and not per media, are carried across.
-    private fun replacePlayer() {
+    private fun replacePlayer(): Boolean {
+        val retirement = retiredRegistry.tryRetire()
+        if (retirement == null) {
+            errorCode = ERROR_PLAYER_BUSY
+            errorDescription = "Previous player teardown is still in progress"
+            updateState(STATE_ERROR)
+            return false
+        }
+
         surfacesReady = false
         surfaceWait.reset()
+        activeGeneration.set(retirement.newGeneration)
+        snapshotCache.reset(retirement.newGeneration)
+
         val retired = mediaPlayer
         retired.setEventListener(null)
         retired.vlcVout.removeCallback(voutCallback)
@@ -411,11 +457,6 @@ internal class VlcPlayerPlatformView(
             // thread and before anything else touches it.
             releaseViews()
         } else {
-            // Its views stay until its stop has returned: its output draws into
-            // a layout of its own, which nothing else uses, and keeps a live
-            // surface for as long as it holds one (FORK.md 29). Its video track
-            // goes now, and its decoder with it; its last picture stays.
-            retired.setVideoTrack(-1)
             // Held at its size: libvlc-android's layout listener on its views
             // answers a resize of the container - a rotation, picture-in-
             // picture - by calling into libVLC on this thread when the player
@@ -431,7 +472,7 @@ internal class VlcPlayerPlatformView(
             videoLayout = layout
             surfaces.replace(retired, mediaPlayer, layout)
         }
-        connect(mediaPlayer)
+        connect(mediaPlayer, retirement.newGeneration)
         mediaPlayer.rate = playbackSpeed
         applyVolume()
         applyVideoGeometry(mediaPlayer)
@@ -440,21 +481,41 @@ internal class VlcPlayerPlatformView(
 
         // Before the stop holds the input lock (VlcSurfaceKeeper.tellsLibVlc).
         surfaceKeepers[retired]?.playerStopping()
+        val retiredGen = retirement.retiredGeneration
+        val isVideoLayout = target is VlcRenderTarget.VideoLayout
         releaser.execute {
-            releaseDelay.beforeStop()
-            retired.stop()
-            mainHandler.post {
-                // Its output has let go of its layout: the views go now, on
-                // the main thread as libvlc-android wants.
-                retired.detachViews()
-                retired.vlcVout.detachViews()
-                surfaceKeepers.remove(retired)?.playerStopped()
-                releaser.execute {
-                    retired.release()
-                    mainHandler.post { applySurfaces(surfaces.released(retired)) }
+            try {
+                if (isVideoLayout) {
+                    retired.setVideoTrack(-1)
+                }
+                releaseDelay.beforeStop()
+                retired.stop()
+            } finally {
+                mainHandler.post {
+                    try {
+                        // Its output has let go of its layout: the views go now, on
+                        // the main thread as libvlc-android wants.
+                        retired.detachViews()
+                        retired.vlcVout.detachViews()
+                        surfaceKeepers.remove(retired)?.playerStopped()
+                    } finally {
+                        releaser.execute {
+                            try {
+                                retired.release()
+                            } finally {
+                                retiredRegistry.markReleased(retiredGen)
+                                mainHandler.post {
+                                    if (!disposed) {
+                                        applySurfaces(surfaces.released(retired))
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+        return true
     }
 
     /// Holds [layout] at the size it has, so its frame keeps its bounds through
@@ -538,7 +599,11 @@ internal class VlcPlayerPlatformView(
         if (pictureAskedFor === player) return
         pictureAskedFor = player
         mainHandler.postDelayed(
-            { applySurfaces(surfaces.pictureUp(player)) },
+            {
+                if (!disposed) {
+                    applySurfaces(surfaces.pictureUp(player))
+                }
+            },
             HELD_PICTURE_RELEASE_DELAY_MS,
         )
     }
@@ -565,6 +630,7 @@ internal class VlcPlayerPlatformView(
     /// stopping.
     private inner class PlayerEvents(
         private val player: MediaPlayer,
+        private val generation: Long,
     ) : MediaPlayer.EventListener {
         override fun onEvent(event: MediaPlayer.Event) {
             if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -575,8 +641,8 @@ internal class VlcPlayerPlatformView(
         }
 
         private fun dispatch(event: MediaPlayer.Event) {
-            if (player === mediaPlayer) {
-                handlePlayerEvent(event)
+            if (!disposed && player === mediaPlayer && generation == activeGeneration.get()) {
+                handlePlayerEvent(event, generation)
             }
         }
     }
@@ -603,8 +669,11 @@ internal class VlcPlayerPlatformView(
         clearInterruption()
         if (requestAudioFocusToPlay()) {
             val player = mediaPlayer
+            val gen = activeGeneration.get()
             playRequests.request {
-                if (!disposed && player === mediaPlayer) player.play()
+                if (!disposed && player === mediaPlayer && gen == activeGeneration.get()) {
+                    player.play()
+                }
             }
         }
         result.success(null)
@@ -619,7 +688,20 @@ internal class VlcPlayerPlatformView(
         // audio back only to snatch it again interrupts whatever took it.
         clearInterruption()
         playRequests.cancel()
-        mediaPlayer.pause()
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
+        snapshotCache.onPlayingStateChanged(false, gen)
+        enqueueCommand {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) return@enqueueCommand
+            withRetainedPlayer(player) { p ->
+                p.pause()
+            }
+            mainHandler.post {
+                if (!disposed && activeGeneration.get() == gen) {
+                    sendSnapshot()
+                }
+            }
+        }
         result.success(null)
     }
 
@@ -634,7 +716,14 @@ internal class VlcPlayerPlatformView(
         // Not mediaPlayer.stop(), which waits on the stream on this thread -
         // see replacePlayer. The source stays loaded on the fresh player, so a
         // play() after stop() starts it again, as it does on libVLC's own stop.
-        replacePlayer()
+        if (!replacePlayer()) {
+            result.error(
+                ERROR_PLAYER_BUSY,
+                "Previous player teardown is still in progress",
+                null,
+            )
+            return
+        }
         lastSource?.let(::load)
         updateState(STATE_STOPPED)
         result.success(null)
@@ -644,8 +733,22 @@ internal class VlcPlayerPlatformView(
         if (!ensureActive(result)) {
             return
         }
-        mediaPlayer.time = milliseconds.coerceAtLeast(0L)
+        val targetMs = milliseconds.coerceAtLeast(0L)
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
+        snapshotCache.onSeekTimeOptimistic(targetMs, gen)
         sendSnapshot()
+        enqueueCommand {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) return@enqueueCommand
+            withRetainedPlayer(player) { p ->
+                p.time = targetMs
+            }
+            mainHandler.post {
+                if (!disposed && activeGeneration.get() == gen) {
+                    sendSnapshot()
+                }
+            }
+        }
         result.success(null)
     }
 
@@ -654,8 +757,21 @@ internal class VlcPlayerPlatformView(
         if (!ensureActive(result)) {
             return
         }
-        mediaPlayer.position = fraction
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
+        snapshotCache.onSeekFractionOptimistic(fraction, gen)
         sendSnapshot()
+        enqueueCommand {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) return@enqueueCommand
+            withRetainedPlayer(player) { p ->
+                p.position = fraction
+            }
+            mainHandler.post {
+                if (!disposed && activeGeneration.get() == gen) {
+                    sendSnapshot()
+                }
+            }
+        }
         result.success(null)
     }
 
@@ -678,8 +794,20 @@ internal class VlcPlayerPlatformView(
             return
         }
         playbackSpeed = speed
-        mediaPlayer.rate = playbackSpeed
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
         sendSnapshot()
+        enqueueCommand {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) return@enqueueCommand
+            withRetainedPlayer(player) { p ->
+                p.rate = speed
+            }
+            mainHandler.post {
+                if (!disposed && activeGeneration.get() == gen) {
+                    sendSnapshot()
+                }
+            }
+        }
         result.success(null)
     }
 
@@ -687,12 +815,51 @@ internal class VlcPlayerPlatformView(
         if (!ensureActive(result)) {
             return
         }
-        if (!mediaPlayer.setAudioDelay(microseconds)) {
-            result.error("vlc_error", "VLC failed to set audio delay.", null)
-            return
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
+        enqueueCommand(
+            onRejected = {
+                result.error("disposed", "The vlc_player has been disposed.", null)
+            },
+        ) {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            var ok = false
+            var retained = false
+            try {
+                retained = withRetainedPlayer(player) { p ->
+                    ok = p.setAudioDelay(microseconds)
+                }
+            } catch (error: RuntimeException) {
+                mainHandler.post {
+                    result.error("vlc_error", error.message ?: "VLC failed to set audio delay.", null)
+                }
+                return@enqueueCommand
+            }
+            if (!retained) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            if (ok) {
+                snapshotCache.onAudioDelayUpdated(microseconds, gen)
+            }
+            mainHandler.post {
+                if (disposed || activeGeneration.get() != gen) {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                } else if (!ok) {
+                    result.error("vlc_error", "VLC failed to set audio delay.", null)
+                } else {
+                    sendSnapshot()
+                    result.success(null)
+                }
+            }
         }
-        sendSnapshot()
-        result.success(null)
     }
 
     /// Restyles the subtitle lines libVLC draws, from their next line; answers
@@ -750,12 +917,51 @@ internal class VlcPlayerPlatformView(
         if (!ensureActive(result)) {
             return
         }
-        if (!mediaPlayer.setSpuDelay(microseconds)) {
-            result.error("vlc_error", "VLC failed to set subtitle delay.", null)
-            return
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
+        enqueueCommand(
+            onRejected = {
+                result.error("disposed", "The vlc_player has been disposed.", null)
+            },
+        ) {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            var ok = false
+            var retained = false
+            try {
+                retained = withRetainedPlayer(player) { p ->
+                    ok = p.setSpuDelay(microseconds)
+                }
+            } catch (error: RuntimeException) {
+                mainHandler.post {
+                    result.error("vlc_error", error.message ?: "VLC failed to set subtitle delay.", null)
+                }
+                return@enqueueCommand
+            }
+            if (!retained) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            if (ok) {
+                snapshotCache.onSubtitleDelayUpdated(microseconds, gen)
+            }
+            mainHandler.post {
+                if (disposed || activeGeneration.get() != gen) {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                } else if (!ok) {
+                    result.error("vlc_error", "VLC failed to set subtitle delay.", null)
+                } else {
+                    sendSnapshot()
+                    result.success(null)
+                }
+            }
         }
-        sendSnapshot()
-        result.success(null)
     }
 
     fun takeSnapshot(width: Int, height: Int, result: MethodChannel.Result) {
@@ -851,13 +1057,52 @@ internal class VlcPlayerPlatformView(
         if (!ensureActive(result)) {
             return
         }
-        if (!mediaPlayer.setAudioTrack(id)) {
-            result.error("track_not_found", "Audio track $id was not found.", null)
-            return
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
+        enqueueCommand(
+            onRejected = {
+                result.error("disposed", "The vlc_player has been disposed.", null)
+            },
+        ) {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            var ok = false
+            var retained = false
+            try {
+                retained = withRetainedPlayer(player) { p ->
+                    ok = p.setAudioTrack(id)
+                }
+            } catch (error: RuntimeException) {
+                mainHandler.post {
+                    result.error("vlc_error", error.message ?: "VLC failed to set audio track.", null)
+                }
+                return@enqueueCommand
+            }
+            if (!retained) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            if (ok) {
+                snapshotCache.onAudioTrackUpdated(id, gen)
+            }
+            mainHandler.post {
+                if (disposed || activeGeneration.get() != gen) {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                } else if (!ok) {
+                    result.error("track_not_found", "Audio track $id was not found.", null)
+                } else {
+                    // ESSelected will follow, but the caller is waiting on this value now.
+                    sendSnapshot(force = true)
+                    result.success(null)
+                }
+            }
         }
-        // ESSelected will follow, but the caller is waiting on this value now.
-        sendSnapshot(force = true)
-        result.success(null)
     }
 
     fun getSubtitleTracks(result: MethodChannel.Result) {
@@ -871,21 +1116,97 @@ internal class VlcPlayerPlatformView(
         if (!ensureActive(result)) {
             return
         }
-        if (!mediaPlayer.setSpuTrack(id)) {
-            result.error("track_not_found", "Subtitle track $id was not found.", null)
-            return
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
+        enqueueCommand(
+            onRejected = {
+                result.error("disposed", "The vlc_player has been disposed.", null)
+            },
+        ) {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            var ok = false
+            var retained = false
+            try {
+                retained = withRetainedPlayer(player) { p ->
+                    ok = p.setSpuTrack(id)
+                }
+            } catch (error: RuntimeException) {
+                mainHandler.post {
+                    result.error("vlc_error", error.message ?: "VLC failed to set subtitle track.", null)
+                }
+                return@enqueueCommand
+            }
+            if (!retained) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            if (ok) {
+                snapshotCache.onSubtitleTrackUpdated(id, gen)
+            }
+            mainHandler.post {
+                if (disposed || activeGeneration.get() != gen) {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                } else if (!ok) {
+                    result.error("track_not_found", "Subtitle track $id was not found.", null)
+                } else {
+                    sendSnapshot(force = true)
+                    result.success(null)
+                }
+            }
         }
-        sendSnapshot(force = true)
-        result.success(null)
     }
 
     fun disableSubtitle(result: MethodChannel.Result) {
         if (!ensureActive(result)) {
             return
         }
-        mediaPlayer.setSpuTrack(-1)
-        sendSnapshot(force = true)
-        result.success(null)
+        val gen = activeGeneration.get()
+        val player = mediaPlayer
+        enqueueCommand(
+            onRejected = {
+                result.error("disposed", "The vlc_player has been disposed.", null)
+            },
+        ) {
+            if (disposed || activeGeneration.get() != gen || player !== mediaPlayer) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            var retained = false
+            try {
+                retained = withRetainedPlayer(player) { p ->
+                    p.setSpuTrack(-1)
+                }
+            } catch (error: RuntimeException) {
+                mainHandler.post {
+                    result.error("vlc_error", error.message ?: "VLC failed to disable subtitles.", null)
+                }
+                return@enqueueCommand
+            }
+            if (!retained) {
+                mainHandler.post {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                }
+                return@enqueueCommand
+            }
+            snapshotCache.onSubtitleTrackUpdated(-1, gen)
+            mainHandler.post {
+                if (disposed || activeGeneration.get() != gen) {
+                    result.error("player_replaced", "The player is no longer active.", null)
+                } else {
+                    sendSnapshot(force = true)
+                    result.success(null)
+                }
+            }
+        }
     }
 
     fun addSubtitle(uri: String, result: MethodChannel.Result) {
@@ -939,6 +1260,8 @@ internal class VlcPlayerPlatformView(
             return
         }
         disposed = true
+        activeGeneration.incrementAndGet()
+        commandExecutor.shutdownNow()
         playRequests.cancel()
         pictureHold.release()
         releaseHeldPicture(now = true)
@@ -978,18 +1301,27 @@ internal class VlcPlayerPlatformView(
         // Before the stop holds the input lock (VlcSurfaceKeeper.tellsLibVlc).
         surfaceKeepers[player]?.playerStopping()
         releaser.execute {
-            releaseDelay.beforeStop()
-            player.stop()
-            mainHandler.post {
-                // Its output has let go: its views go, on the main thread.
-                player.detachViews()
-                player.vlcVout.detachViews()
-                surfaceKeepers.remove(player)?.playerStopped()
-                // Texture registry calls belong on the platform thread.
-                producer?.release()
-                releaser.execute {
-                    player.release()
-                    libVLC.release()
+            try {
+                releaseDelay.beforeStop()
+                player.stop()
+            } finally {
+                mainHandler.post {
+                    try {
+                        // Its output has let go: its views go, on the main thread.
+                        player.detachViews()
+                        player.vlcVout.detachViews()
+                    } finally {
+                        surfaceKeepers.remove(player)?.playerStopped()
+                        // Texture registry calls belong on the platform thread.
+                        producer?.release()
+                        releaser.execute {
+                            try {
+                                player.release()
+                            } finally {
+                                libVLC.release()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1051,14 +1383,15 @@ internal class VlcPlayerPlatformView(
         if (change == VlcPictureHold.Change.RELEASE) releaseHeldPicture()
     }
 
-    private fun handlePlayerEvent(event: MediaPlayer.Event) {
-        if (disposed) {
+    private fun handlePlayerEvent(event: MediaPlayer.Event, generation: Long) {
+        if (disposed || generation != activeGeneration.get()) {
             return
         }
 
         when (event.type) {
             MediaPlayer.Event.Opening -> {
                 bufferingProgress = null
+                snapshotCache.onPlayingStateChanged(false, generation)
                 pictureHold.onOpening()
                 updateState(STATE_OPENING)
             }
@@ -1077,7 +1410,7 @@ internal class VlcPlayerPlatformView(
                 // while the demuxer is mid-fill, so a trailing Buffering below
                 // 100 can arrive after Paused and would overwrite STATE_PAUSED
                 // with a spinner over a frame the viewer asked to hold.
-                if (mediaPlayer.isPlaying) {
+                if (snapshotCache.read().isPlaying) {
                     updateState(if (percent < 100.0f) STATE_BUFFERING else STATE_PLAYING)
                 } else {
                     // The first fill, before libVLC plays: Dart keeps the
@@ -1087,14 +1420,18 @@ internal class VlcPlayerPlatformView(
             }
             MediaPlayer.Event.Playing -> {
                 bufferingProgress = null
+                snapshotCache.onPlayingStateChanged(true, generation)
+                schedulePropertyRefresh(generation, mediaPlayer)
                 updateState(STATE_PLAYING)
             }
             MediaPlayer.Event.Paused -> {
                 bufferingProgress = null
+                snapshotCache.onPlayingStateChanged(false, generation)
                 updateState(STATE_PAUSED)
             }
             MediaPlayer.Event.Stopped -> {
                 bufferingProgress = null
+                snapshotCache.onPlayingStateChanged(false, generation)
                 applyHold(pictureHold.onMediaGone())
                 // Focus is deliberately not abandoned here. Replacing the media
                 // on a running player emits Stopped, and this event arrives a
@@ -1105,6 +1442,7 @@ internal class VlcPlayerPlatformView(
             }
             MediaPlayer.Event.EndReached -> {
                 bufferingProgress = null
+                snapshotCache.onPlayingStateChanged(false, generation)
                 applyHold(pictureHold.onMediaGone())
                 // Nothing left to play: hold audio no longer, so whatever was
                 // ducked or paused behind us can come back on its own. A
@@ -1114,6 +1452,7 @@ internal class VlcPlayerPlatformView(
             }
             MediaPlayer.Event.EncounteredError -> {
                 bufferingProgress = null
+                snapshotCache.onPlayingStateChanged(false, generation)
                 applyHold(pictureHold.onMediaGone())
                 errorCode = ERROR_PLAYBACK
                 errorDescription = "VLC encountered an error while playing the media."
@@ -1123,11 +1462,16 @@ internal class VlcPlayerPlatformView(
                 // A new video output: the picture's size, and whether its
                 // display draws the lines itself, are known from here.
                 reapplySubtitleLook()
+                schedulePropertyRefresh(generation, mediaPlayer)
                 sendSnapshot()
             }
             MediaPlayer.Event.TimeChanged -> {
+                snapshotCache.onTimeChanged(event.timeChanged, generation)
                 applyHold(pictureHold.onTimeChanged())
                 showPictureOf(mediaPlayer)
+                if (snapshotCache.read().videoWidth == 0) {
+                    schedulePropertyRefresh(generation, mediaPlayer)
+                }
                 sendSnapshot()
             }
             MediaPlayer.Event.PositionChanged -> {
@@ -1135,13 +1479,22 @@ internal class VlcPlayerPlatformView(
                 // (lib/media_player.c, INPUT_EVENT_POSITION): the first is the
                 // time report that ends a hold, so the snapshot of the first
                 // move already says so, at the new picture's size (FORK.md 30).
+                snapshotCache.onPositionChanged(event.positionChanged, generation)
                 applyHold(pictureHold.onTimeChanged())
                 sendSnapshot()
             }
-            MediaPlayer.Event.LengthChanged,
-            MediaPlayer.Event.SeekableChanged,
-            MediaPlayer.Event.ESSelected,
-            -> sendSnapshot()
+            MediaPlayer.Event.LengthChanged -> {
+                snapshotCache.onLengthChanged(event.lengthChanged, generation)
+                sendSnapshot()
+            }
+            MediaPlayer.Event.SeekableChanged -> {
+                snapshotCache.onSeekableChanged(event.seekable, generation)
+                sendSnapshot()
+            }
+            MediaPlayer.Event.ESSelected -> {
+                schedulePropertyRefresh(generation, mediaPlayer)
+                sendSnapshot()
+            }
             MediaPlayer.Event.ESAdded,
             MediaPlayer.Event.ESDeleted,
             -> {
@@ -1156,6 +1509,7 @@ internal class VlcPlayerPlatformView(
                 ) {
                     trackRevision += 1
                 }
+                schedulePropertyRefresh(generation, mediaPlayer)
                 sendSnapshot()
             }
         }
@@ -1185,9 +1539,18 @@ internal class VlcPlayerPlatformView(
             return
         }
         restoreDuckedVolume()
-        if (mediaPlayer.isPlaying) {
+        if (snapshotCache.read().isPlaying) {
             interruption = reason
-            mediaPlayer.pause()
+            val gen = activeGeneration.get()
+            val player = mediaPlayer
+            snapshotCache.onPlayingStateChanged(false, gen)
+            enqueueCommand {
+                if (!disposed && activeGeneration.get() == gen && player === mediaPlayer) {
+                    withRetainedPlayer(player) { p ->
+                        p.pause()
+                    }
+                }
+            }
             updateState(STATE_PAUSED)
             return
         }
@@ -1393,31 +1756,101 @@ internal class VlcPlayerPlatformView(
         }
     }
 
+    private inline fun withRetainedPlayer(
+        player: MediaPlayer,
+        block: (MediaPlayer) -> Unit,
+    ): Boolean {
+        if (!player.retain()) {
+            return false
+        }
+        try {
+            block(player)
+            return true
+        } finally {
+            player.release()
+        }
+    }
+
+    private fun enqueueCommand(onRejected: (() -> Unit)? = null, task: () -> Unit) {
+        try {
+            commandExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            onRejected?.invoke()
+        }
+    }
+
+    private fun schedulePropertyRefresh(
+        expectedGeneration: Long = activeGeneration.get(),
+        player: MediaPlayer = mediaPlayer,
+    ) {
+        if (disposed || activeGeneration.get() != expectedGeneration || player !== mediaPlayer) {
+            return
+        }
+        enqueueCommand {
+            if (disposed || activeGeneration.get() != expectedGeneration || player !== mediaPlayer) {
+                return@enqueueCommand
+            }
+            var updated = false
+            try {
+                withRetainedPlayer(player) { p ->
+                    val audioDelay = p.audioDelay
+                    val spuDelay = p.spuDelay
+                    val audioTrack = p.audioTrack
+                    val spuTrack = p.spuTrack
+                    val videoTrack = sizedVideoTrackFor(p)
+                    updated = snapshotCache.onPropertiesRefreshed(
+                        expectedGeneration = expectedGeneration,
+                        audioDelay = audioDelay,
+                        subtitleDelay = spuDelay,
+                        audioTrack = audioTrack,
+                        subtitleTrack = spuTrack,
+                        videoWidth = videoTrack?.width ?: 0,
+                        videoHeight = videoTrack?.height ?: 0,
+                        videoOrientation = videoTrack?.orientation ?: 0,
+                    )
+                }
+            } catch (_: RuntimeException) {
+                return@enqueueCommand
+            }
+            if (updated) {
+                mainHandler.post {
+                    if (!disposed && activeGeneration.get() == expectedGeneration) {
+                        sendSnapshot()
+                    }
+                }
+            }
+        }
+    }
+
     private fun sendSnapshot(force: Boolean = false) {
         if (disposed) {
             return
         }
 
-        val duration = mediaPlayer.length.coerceAtLeast(0L)
-        val isSeekable = mediaPlayer.isSeekable
+        val cached = snapshotCache.read()
+        val duration = cached.duration
+        val isSeekable = cached.isSeekable
         val event = HashMap<String, Any?>()
         event["state"] = state
-        event["position"] = mediaPlayer.time.coerceAtLeast(0L)
+        event["position"] = cached.position
         event["duration"] = duration
-        event["positionFraction"] = mediaPlayer.position.toDouble()
+        event["positionFraction"] = cached.positionFraction
         event["volume"] = volume
         event["playbackSpeed"] = playbackSpeed.toDouble()
-        event["audioDelay"] = mediaPlayer.audioDelay
-        event["subtitleDelay"] = mediaPlayer.spuDelay
+        event["audioDelay"] = cached.audioDelay
+        event["subtitleDelay"] = cached.subtitleDelay
         // -1 when there is none / subtitles are off; Dart normalises to null.
-        event["audioTrack"] = mediaPlayer.audioTrack
-        event["subtitleTrack"] = mediaPlayer.spuTrack
+        event["audioTrack"] = cached.audioTrack
+        event["subtitleTrack"] = cached.subtitleTrack
         event["trackRevision"] = trackRevision
         event["isReady"] = isReadyState(state)
         event["isSeekable"] = isSeekable
         event["isLive"] = isLiveState(state) && duration == 0L && !isSeekable
         event["interruption"] = interruption
-        putVideoShape(event)
+        if (cached.videoWidth > 0 && cached.videoHeight > 0) {
+            event["videoSize"] = mapOf("width" to cached.videoWidth, "height" to cached.videoHeight)
+            event["videoOrientation"] = cached.videoOrientation
+        }
         // The decision, the same on every backend (FORK.md 30); the overlay
         // outlives a hold by its removal's delay.
         event["pictureHeld"] = pictureHold.held
@@ -1439,31 +1872,6 @@ internal class VlcPlayerPlatformView(
     }
 
     /**
-     * Puts the video's stored size and its rotation into the snapshot.
-     *
-     * One function, and one read of `currentVideoTrack` once the track is
-     * sized, because that property walks the media's track array every time it
-     * is touched and this runs on every snapshot.
-     *
-     * `videoSize` stays the *stored* size - the elementary stream's own width
-     * and height - because that is what this key means on every other platform
-     * and what the layout code expects. The rotation goes beside it rather than
-     * being folded into it. A clip shot in portrait on a handset is stored as
-     * landscape frames plus a 90 degree matrix, so the two have to be combined
-     * to get the shape a viewer sees, and Dart is where that happens: it is the
-     * only side of this channel the project's CI runs tests on.
-     *
-     * Nothing is sent before the first video track exists and has a size.
-     * `currentVideoTrack` is null while the player is still opening, which is
-     * exactly when a shape would be a guess.
-     */
-    private fun putVideoShape(event: HashMap<String, Any?>) {
-        val track = sizedVideoTrack() ?: return
-        event["videoSize"] = mapOf("width" to track.width, "height" to track.height)
-        event["videoOrientation"] = track.orientation
-    }
-
-    /**
      * The current video track, once libVLC knows its size.
      *
      * libvlc-android's `Media` caches its track array the first time anything
@@ -1481,15 +1889,17 @@ internal class VlcPlayerPlatformView(
      * snapshot until libVLC has an answer. A sized track, or no video track at
      * all, costs nothing extra.
      */
-    private fun sizedVideoTrack(): IMedia.VideoTrack? {
-        val cached = mediaPlayer.currentVideoTrack ?: return null
+    private fun sizedVideoTrack(): IMedia.VideoTrack? = sizedVideoTrackFor(mediaPlayer)
+
+    private fun sizedVideoTrackFor(player: MediaPlayer): IMedia.VideoTrack? {
+        val cached = player.currentVideoTrack ?: return null
         if (cached.width > 0 && cached.height > 0) {
             return cached
         }
-        if (!dropCachedTracks()) {
+        if (!dropCachedTracksFor(player)) {
             return null
         }
-        return mediaPlayer.currentVideoTrack?.takeIf { it.width > 0 && it.height > 0 }
+        return player.currentVideoTrack?.takeIf { it.width > 0 && it.height > 0 }
     }
 
     /**
@@ -1502,10 +1912,12 @@ internal class VlcPlayerPlatformView(
      * locks, and guarded, so a libvlc build without the field falls back to
      * the old behaviour rather than failing the snapshot.
      */
-    private fun dropCachedTracks(): Boolean {
+    private fun dropCachedTracks(): Boolean = dropCachedTracksFor(mediaPlayer)
+
+    private fun dropCachedTracksFor(player: MediaPlayer): Boolean {
         val field = nativeTracksField ?: return false
         // getMedia() retains the media, so every call is paired with a release.
-        val media = mediaPlayer.media ?: return false
+        val media = player.media ?: return false
         return try {
             synchronized(media) { field.set(media, null) }
             true
@@ -1558,11 +1970,10 @@ internal class VlcPlayerPlatformView(
 
         /**
          * Where libVLC players are stopped and released: never the main
-         * thread, see [replacePlayer]. A thread per job rather than a single
-         * worker, so one teardown stuck behind a stalled read does not hold
-         * up every one after it.
+         * thread, see [replacePlayer]. Bounded to 3 daemon threads so stalled
+         * reads cannot spawn unbounded OS threads in a 32-bit process.
          */
-        val releaser: ExecutorService = Executors.newCachedThreadPool { job ->
+        val releaser: ExecutorService = Executors.newFixedThreadPool(3) { job ->
             Thread(job, "vlc-release").apply { isDaemon = true }
         }
 
@@ -1602,6 +2013,7 @@ internal class VlcPlayerPlatformView(
 
         const val ERROR_PLAYBACK = "playback_error"
         const val ERROR_SET_SOURCE_FAILED = "set_source_failed"
+        const val ERROR_PLAYER_BUSY = "player_busy"
 
         /// Always a plain fit: every fit reaches libVLC as a crop or an aspect
         /// ratio through [setVideoGeometry], so the picture the view is handed

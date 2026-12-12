@@ -150,5 +150,80 @@ void main() {
         greaterThan((box.width * _phoneDevicePixelRatio).round()),
       );
     });
+
+    testWidgets(
+      'lightweightEffects disables ImageFiltered blur and bounds fallback poster decode on TV',
+      (tester) async {
+        tester.view.devicePixelRatio = _tvDevicePixelRatio;
+        tester.view.physicalSize = _tvPhysicalSize;
+        addTearDown(tester.view.reset);
+
+        final posterOnlyMovie = MultimediaItem(
+          title: 'Poster Only TV',
+          url: 'https://fake.test/poster-only',
+          posterUrl: 'https://fake.test/poster.jpg',
+          bannerUrl: '',
+          contentType: MultimediaContentType.movie,
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              builder: (context, child) => _TvDensityClamp(child: child!),
+              home: Scaffold(
+                body: ExploreCarousel(
+                  movies: [posterOnlyMovie],
+                  lightweightEffects: true,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byType(ImageFiltered), findsNothing);
+        final images = tester
+            .widgetList<CachedNetworkImage>(find.byType(CachedNetworkImage))
+            .toList();
+        expect(images.length, greaterThanOrEqualTo(2));
+        for (final img in images) {
+          expect(img.memCacheWidth, isNotNull);
+          expect(img.memCacheWidth, greaterThan(0));
+        }
+      },
+    );
+
+    testWidgets(
+      'keeps ImageFiltered blur when lightweightEffects is false on wide desktop',
+      (tester) async {
+        tester.view.devicePixelRatio = _tvDevicePixelRatio;
+        tester.view.physicalSize = _tvPhysicalSize;
+        addTearDown(tester.view.reset);
+
+        final posterOnlyMovie = MultimediaItem(
+          title: 'Poster Only Desktop',
+          url: 'https://fake.test/poster-only-desktop',
+          posterUrl: 'https://fake.test/poster.jpg',
+          bannerUrl: '',
+          contentType: MultimediaContentType.movie,
+        );
+
+        await tester.pumpWidget(
+          ProviderScope(
+            child: MaterialApp(
+              home: Scaffold(
+                body: ExploreCarousel(
+                  movies: [posterOnlyMovie],
+                  lightweightEffects: false,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+
+        expect(find.byType(ImageFiltered), findsOneWidget);
+      },
+    );
   });
 }

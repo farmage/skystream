@@ -273,5 +273,69 @@ void main() {
       expect(result, isNull);
       expect(adapter.requestCount, 0);
     });
+
+    test(
+      'enforces maxConcurrency, emits onItemResolved incrementally, and honors isCancelled',
+      () async {
+        var inFlight = 0;
+        var peakInFlight = 0;
+        final adapter = _StubAdapter((options) async {
+          inFlight++;
+          if (inFlight > peakInFlight) peakInFlight = inFlight;
+          await Future<void>.delayed(const Duration(milliseconds: 20));
+          inFlight--;
+
+          final uri = options.uri.toString();
+          if (uri.contains('v3-cinemeta.strem.io')) {
+            final match = RegExp(r'Movie(\d+)').firstMatch(uri);
+            final id = match?.group(1) ?? '0';
+            return _jsonBody({
+              'metas': [
+                {'id': 'tt000000$id', 'name': 'Movie$id', 'releaseInfo': '2024'},
+              ],
+            });
+          }
+          if (uri.contains('images.metahub.space/background/large/')) {
+            return _emptyBody(status: 200);
+          }
+          return _emptyBody(status: 404);
+        });
+
+        final dio = Dio()..httpClientAdapter = adapter;
+        final enricher = HomeHeroBackdropEnricher(dio: dio);
+
+        final items = List.generate(
+          5,
+          (i) => MultimediaItem(
+            title: 'Movie$i',
+            url: 'https://example.com/m$i',
+            posterUrl: 'https://example.com/p$i.jpg',
+            contentType: MultimediaContentType.movie,
+            year: 2024,
+          ),
+        );
+
+        final resolvedIndices = <int>[];
+        var cancelled = false;
+        final result = await enricher.enrichHeroItems(
+          items,
+          maxItems: 5,
+          maxConcurrency: 2,
+          isCancelled: () => cancelled,
+          onItemResolved: (index, artwork) {
+            resolvedIndices.add(index);
+            if (resolvedIndices.length >= 2) {
+              cancelled = true;
+            }
+          },
+        );
+
+        expect(peakInFlight, lessThanOrEqualTo(2));
+        expect(resolvedIndices.length, greaterThanOrEqualTo(2));
+        expect(resolvedIndices.length, lessThan(5));
+        expect(resolvedIndices.first, anyOf(0, 1));
+        expect(result, isNull);
+      },
+    );
   });
 }

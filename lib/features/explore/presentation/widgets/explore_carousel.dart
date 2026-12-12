@@ -10,6 +10,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:visibility_detector/visibility_detector.dart';
 
+import '../../../../core/providers/device_info_provider.dart';
 import '../../../../core/utils/image_utils.dart';
 import '../../../../core/utils/layout_constants.dart';
 
@@ -39,6 +40,11 @@ class ExploreCarousel extends ConsumerStatefulWidget {
   /// so the parent can drive prev/next from an external UI (e.g. header arrows).
   final void Function(HeroCarouselController controller)? onControllerReady;
 
+  /// When `true`, skips expensive GPU effects (backdrop blur, poster
+  /// `BoxShadow`) for low-power/TV GPUs. When omitted (`null`), resolves from
+  /// [deviceProfileProvider]'s `isTv` flag (defaulting to `false`).
+  final bool? lightweightEffects;
+
   const ExploreCarousel({
     super.key,
     required this.movies,
@@ -46,6 +52,7 @@ class ExploreCarousel extends ConsumerStatefulWidget {
     this.onTap,
     this.onNavigateUp,
     this.onControllerReady,
+    this.lightweightEffects,
   });
 
   @override
@@ -224,6 +231,9 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
     // used to be OR-ed in here could never change the answer for one.
     final isDesktop =
         size.width > LayoutConstants.exploreCarouselDesktopBreakpoint;
+    final useLightweightEffects =
+        widget.lightweightEffects ??
+        (ref.watch(deviceProfileProvider).asData?.value.isTv ?? false);
 
     return VisibilityDetector(
       key: const Key('explore-carousel-visibility'),
@@ -331,6 +341,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
                           child: _buildCarouselStack(
                             heroHeight,
                             isDesktop: isDesktop,
+                            lightweightEffects: useLightweightEffects,
                           ),
                         ),
                       ),
@@ -354,6 +365,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
                       child: _buildCarouselStack(
                         heroHeight,
                         isDesktop: isDesktop,
+                        lightweightEffects: useLightweightEffects,
                       ),
                     ),
                   ),
@@ -368,7 +380,11 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
   // Entry: scale 0.8→1, opacity 0→1  |  Exit: scale 1→1.2, opacity 1→0  |  400ms
   // ---------------------------------------------------------------------------
 
-  Widget _buildCarouselStack(double height, {required bool isDesktop}) {
+  Widget _buildCarouselStack(
+    double height, {
+    required bool isDesktop,
+    required bool lightweightEffects,
+  }) {
     return Stack(
       children: [
         // Previous slide (exiting) — only during transition
@@ -385,6 +401,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
                     height,
                     _previousSlide!,
                     isDesktop: isDesktop,
+                    lightweightEffects: lightweightEffects,
                   ),
                 ),
               );
@@ -405,12 +422,18 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
                         height,
                         _currentSlide,
                         isDesktop: isDesktop,
+                        lightweightEffects: lightweightEffects,
                       ),
                     ),
                   );
                 },
               )
-            : _buildSlideForIndex(height, _currentSlide, isDesktop: isDesktop),
+            : _buildSlideForIndex(
+                height,
+                _currentSlide,
+                isDesktop: isDesktop,
+                lightweightEffects: lightweightEffects,
+              ),
 
         // Progress bar indicators
         if (widget.movies.length > 1)
@@ -447,12 +470,25 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
     double height,
     int index, {
     required bool isDesktop,
+    required bool lightweightEffects,
   }) {
     final movie = widget.movies[index];
     if (widget.scrollController == null) {
-      return _buildStaticItem(context, movie, height, isDesktop: isDesktop);
+      return _buildStaticItem(
+        context,
+        movie,
+        height,
+        isDesktop: isDesktop,
+        lightweightEffects: lightweightEffects,
+      );
     }
-    return _buildCarouselItem(context, movie, height, isDesktop: isDesktop);
+    return _buildCarouselItem(
+      context,
+      movie,
+      height,
+      isDesktop: isDesktop,
+      lightweightEffects: lightweightEffects,
+    );
   }
 
   void _navigateToDetails(BuildContext context, MultimediaItem movie) {
@@ -472,6 +508,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
     MultimediaItem movie,
     double height, {
     bool isDesktop = false,
+    bool lightweightEffects = false,
   }) {
     final theme = Theme.of(context);
     final scaffoldColor = theme.scaffoldBackgroundColor;
@@ -501,6 +538,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
               movie: movie,
               height: height,
               isDesktop: isDesktop,
+              lightweightEffects: lightweightEffects,
               parallaxOffset: parallaxOffset,
               contentOffset: contentOffset,
               opacity: opacity,
@@ -518,6 +556,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
     MultimediaItem movie,
     double height, {
     bool isDesktop = false,
+    bool lightweightEffects = false,
   }) {
     final theme = Theme.of(context);
     return GestureDetector(
@@ -534,6 +573,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
         movie: movie,
         height: height,
         isDesktop: isDesktop,
+        lightweightEffects: lightweightEffects,
         parallaxOffset: 0,
         contentOffset: 0,
         opacity: 1.0,
@@ -548,6 +588,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
     required MultimediaItem movie,
     required double height,
     required bool isDesktop,
+    required bool lightweightEffects,
     required double parallaxOffset,
     required double contentOffset,
     required double opacity,
@@ -604,16 +645,22 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
                 if (hasDedicatedBackdrop) return bgImage;
                 // Fallback when a provider only supplies a vertical 2:3 poster:
                 // soften it into a darkened ambient backdrop instead of a
-                // pixelated zoomed-in crop.
+                // pixelated zoomed-in crop. On TV (`lightweightEffects`), skip
+                // the expensive Gaussian blur GPU pass and rely on darken +
+                // gradient scrims.
+                final darkened = ColorFiltered(
+                  colorFilter: ColorFilter.mode(
+                    Colors.black.withValues(
+                      alpha: lightweightEffects ? 0.45 : 0.35,
+                    ),
+                    BlendMode.darken,
+                  ),
+                  child: bgImage,
+                );
+                if (lightweightEffects) return darkened;
                 return ImageFiltered(
                   imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
-                  child: ColorFiltered(
-                    colorFilter: ColorFilter.mode(
-                      Colors.black.withValues(alpha: 0.35),
-                      BlendMode.darken,
-                    ),
-                    child: bgImage,
-                  ),
+                  child: darkened,
                 );
               },
             ),
@@ -631,20 +678,36 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     borderRadius: BorderRadius.circular(14),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.55),
-                        blurRadius: 24,
-                        offset: const Offset(0, 10),
-                      ),
-                    ],
+                    border: lightweightEffects
+                        ? Border.all(
+                            color: Colors.white.withValues(alpha: 0.14),
+                            width: 1,
+                          )
+                        : null,
+                    boxShadow: lightweightEffects
+                        ? null
+                        : [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.55),
+                              blurRadius: 24,
+                              offset: const Offset(0, 10),
+                            ),
+                          ],
                   ),
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(14),
-                    child: CachedNetworkImage(
-                      imageUrl: movie.posterUrl,
-                      fit: BoxFit.cover,
-                      errorWidget: (_, _, _) => const SizedBox.shrink(),
+                    child: LayoutBuilder(
+                      builder: (context, constraints) => CachedNetworkImage(
+                        imageUrl: movie.posterUrl,
+                        fit: BoxFit.cover,
+                        memCacheWidth: ImageUtils.coverDecodeWidth(
+                          context,
+                          width: constraints.maxWidth,
+                          height: constraints.maxHeight,
+                          sourceAspectRatio: ImageUtils.posterAspectRatio,
+                        ),
+                        errorWidget: (_, _, _) => const SizedBox.shrink(),
+                      ),
                     ),
                   ),
                 ),

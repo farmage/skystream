@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
 import '../../../../core/domain/entity/multimedia_item.dart';
@@ -14,6 +15,35 @@ import '../data/home_hero_backdrop_enricher.dart';
 import './home_state.dart';
 
 part 'home_provider.g.dart';
+
+String heroArtworkKey(MultimediaItem item) =>
+    item.url.isNotEmpty ? item.url : '${item.id}_${item.title}';
+
+/// Holds incrementally resolved Hero widescreen backdrops/logos separately from
+/// [HomeData] so Hero enrichment never triggers a full [HomeScreen] rebuild.
+class HomeHeroArtwork extends Notifier<Map<String, ResolvedHeroArtwork>> {
+  @override
+  Map<String, ResolvedHeroArtwork> build() {
+    ref.watch(activeProviderProvider);
+    return const {};
+  }
+
+  void setArtwork(String key, ResolvedHeroArtwork artwork) {
+    if (artwork.isEmpty) return;
+    state = {...state, key: artwork};
+  }
+
+  void clear() {
+    if (state.isNotEmpty) {
+      state = const {};
+    }
+  }
+}
+
+final homeHeroArtworkProvider =
+    NotifierProvider<HomeHeroArtwork, Map<String, ResolvedHeroArtwork>>(
+      HomeHeroArtwork.new,
+    );
 
 @riverpod
 class HomeData extends _$HomeData {
@@ -54,6 +84,7 @@ class HomeData extends _$HomeData {
     final token = ++_fetchToken;
     fetchStartedAt = _now();
     state = const HomeLoading();
+    ref.read(homeHeroArtworkProvider.notifier).clear();
 
     final activeProvider = ref.read(activeProviderProvider);
     if (activeProvider == null) {
@@ -101,11 +132,20 @@ class HomeData extends _$HomeData {
 
     try {
       final enricher = ref.read(homeHeroBackdropEnricherProvider);
-      final enriched = await enricher.enrichHeroItems(heroItems, maxItems: 7);
-      if (enriched == null || !_isCurrent(token)) return;
-      final nextData = Map<String, List<MultimediaItem>>.from(items);
-      nextData[heroKey] = enriched;
-      state = HomeSuccess(nextData);
+      await enricher.enrichHeroItems(
+        heroItems,
+        maxItems: 7,
+        isCancelled: () => !_isCurrent(token),
+        onItemResolved: (index, artwork) {
+          if (!_isCurrent(token) || index < 0 || index >= heroItems.length) {
+            return;
+          }
+          ref.read(homeHeroArtworkProvider.notifier).setArtwork(
+            heroArtworkKey(heroItems[index]),
+            artwork,
+          );
+        },
+      );
     } catch (_) {
       // Backdrop enrichment is best-effort; never fail Home on lookup errors.
     }

@@ -178,7 +178,37 @@ class RecoveryLimits {
     this.retryAfterCap = const Duration(seconds: 30),
     this.neverPlayedWait = const Duration(seconds: 30),
     this.offlineChecks = const Duration(seconds: 10),
+    this.teardownBusyBackoff = const <Duration>[
+      Duration(seconds: 3),
+      Duration(seconds: 6),
+      Duration(seconds: 10),
+    ],
   });
+
+  /// Conservative limits for low-memory / Android TV devices to avoid rapid
+  /// native player churn and aggressive background probing.
+  static const RecoveryLimits lowMemory = RecoveryLimits(
+    backoff: <Duration>[
+      Duration(seconds: 2),
+      Duration(seconds: 4),
+      Duration(seconds: 8),
+      Duration(seconds: 15),
+    ],
+    liveReconnectDelay: Duration(seconds: 4),
+    sessionReopens: 12,
+    fastChecks: Duration(seconds: 4),
+    slowChecks: Duration(seconds: 15),
+    witnessEvery: Duration(seconds: 15),
+    offlineChecks: Duration(seconds: 15),
+    teardownBusyBackoff: <Duration>[
+      Duration(seconds: 4),
+      Duration(seconds: 8),
+      Duration(seconds: 15),
+    ],
+  );
+
+  /// Alias for [lowMemory] tailored for TV hardware.
+  static const RecoveryLimits tv = lowMemory;
 
   /// "Reopen the same source, 1, 2, 4 and 8 s apart. Then fail over." A busy
   /// server's schedule too.
@@ -220,6 +250,10 @@ class RecoveryLimits {
   /// How often a wait checks while the device says it is offline, in case a
   /// connectivity event is missed (the plan's decision 9).
   final Duration offlineChecks;
+
+  /// Backoff schedule when the native player reports teardown-busy
+  /// (`player_busy` / `Previous player teardown is still in progress`).
+  final List<Duration> teardownBusyBackoff;
 }
 
 /// Decides what recovery does, one step at a time.
@@ -514,9 +548,28 @@ class RecoveryPolicy {
     return const Carry();
   }
 
+  static bool _isTeardownBusyDetail(String detail) {
+    final lower = detail.toLowerCase();
+    return lower.contains('player_busy') ||
+        lower.contains('teardown is still in progress');
+  }
+
   RecoveryStep _classify(_Recovery recovery) {
     if (recovery.sign == FailureSign.unreachableWhileOpening) {
       return _abandonUnreachable(recovery);
+    }
+    if (_isTeardownBusyDetail(recovery.detail)) {
+      if (_retries >= limits.teardownBusyBackoff.length) {
+        return _failOver(recovery.detail);
+      }
+      final wait = limits.teardownBusyBackoff[_retries];
+      _retries += 1;
+      return _reopenAfter(
+        recovery,
+        wait,
+        live: _live,
+        keepPicture: recovery.sign != FailureSign.noPicture,
+      );
     }
     final revert = _revertTo;
     // A pick that will not play must cost the viewer nothing: back to the

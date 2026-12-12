@@ -99,24 +99,41 @@ class HomeHeroBackdropEnricher {
     return results;
   }
 
-  /// Enriches up to [maxItems] items in [items] in parallel, returning a new
-  /// list if at least one item gained a backdrop or logo, or `null` when
-  /// nothing changed.
+  /// Enriches up to [maxItems] items in [items] using a bounded worker pool
+  /// ([maxConcurrency]), processing from index `0` upwards.
+  ///
+  /// When [onItemResolved] is provided, it is invoked immediately as each item's
+  /// artwork resolves. When [isCancelled] returns `true`, remaining items are
+  /// skipped and `null` is returned.
   Future<List<MultimediaItem>?> enrichHeroItems(
     List<MultimediaItem> items, {
     int maxItems = 7,
+    int maxConcurrency = 2,
+    void Function(int index, ResolvedHeroArtwork artwork)? onItemResolved,
+    bool Function()? isCancelled,
   }) async {
-    if (items.isEmpty) return null;
+    if (items.isEmpty || maxItems <= 0) return null;
     final limit = items.length < maxItems ? items.length : maxItems;
     final updated = List<MultimediaItem>.from(items);
     var changed = false;
+    var nextIndex = 0;
+    final workerCount = maxConcurrency < 1
+        ? 1
+        : (maxConcurrency < limit ? maxConcurrency : limit);
 
-    await Future.wait(
-      List.generate(limit, (index) async {
+    Future<void> worker() async {
+      while (true) {
+        if (isCancelled?.call() == true) return;
+        final index = nextIndex;
+        if (index >= limit) return;
+        nextIndex++;
+
         final item = items[index];
-        if (!needsBackdrop(item)) return;
+        if (!needsBackdrop(item)) continue;
+
         final artwork = await resolveArtwork(item);
-        if (artwork.isEmpty) return;
+        if (isCancelled?.call() == true) return;
+        if (artwork.isEmpty) continue;
 
         final nextBanner =
             (artwork.bannerUrl != null && artwork.bannerUrl!.isNotEmpty)
@@ -135,10 +152,13 @@ class HomeHeroBackdropEnricher {
             logoUrl: nextLogo,
           );
           changed = true;
+          onItemResolved?.call(index, artwork);
         }
-      }),
-    );
+      }
+    }
 
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+    if (isCancelled?.call() == true) return null;
     return changed ? updated : null;
   }
 

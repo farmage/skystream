@@ -4,8 +4,10 @@ import '../../cloudstream/presentation/cloudstream_badge.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import 'home_provider.dart';
-import 'home_state.dart';
+import '../../../core/domain/entity/multimedia_item.dart';
+import '../data/home_hero_backdrop_enricher.dart';
+import './home_provider.dart';
+import './home_state.dart';
 import 'widgets/home_check_card.dart';
 
 import 'package:skystream/features/home/presentation/widgets/continue_watching_section.dart';
@@ -350,31 +352,11 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
             slivers: [
               if (data.containsKey('Trending'))
                 SliverToBoxAdapter(
-                  child: ExploreCarousel(
-                    movies: data['Trending']!.take(7).toList(),
-                    scrollController: _scrollController,
-                    onNavigateUp: () => _firstActionFocusNode.requestFocus(),
-                    onControllerReady: (c) =>
-                        setState(() => _carouselController = c),
-                    onTap: (item) {
-                      DetailsRoute($extra: DetailsRouteExtra(item: item))
-                          .push<void>(context);
-                    },
-                  ),
+                  child: _buildHeroCarousel(data['Trending']!),
                 )
               else if (data.isNotEmpty)
                 SliverToBoxAdapter(
-                  child: ExploreCarousel(
-                    movies: data.values.first.take(7).toList(),
-                    scrollController: _scrollController,
-                    onNavigateUp: () => _firstActionFocusNode.requestFocus(),
-                    onControllerReady: (c) =>
-                        setState(() => _carouselController = c),
-                    onTap: (item) {
-                      DetailsRoute($extra: DetailsRouteExtra(item: item))
-                          .push<void>(context);
-                    },
-                  ),
+                  child: _buildHeroCarousel(data.values.first),
                 )
               else if (!isWidescreen)
                 // No carousel — add top padding so content below doesn't
@@ -442,6 +424,54 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
         ),
       ),
     };
+  }
+
+  Widget _buildHeroCarousel(List<MultimediaItem> rawMovies) {
+    final baseMovies = rawMovies.take(7).toList();
+    return Consumer(
+      builder: (context, ref, _) {
+        final artworkMap = ref.watch(homeHeroArtworkProvider);
+        final isTv =
+            ref.watch(deviceProfileProvider).asData?.value.isTv ?? false;
+        final movies = artworkMap.isEmpty
+            ? baseMovies
+            : [
+                for (final item in baseMovies)
+                  _applyHeroArtwork(item, artworkMap[heroArtworkKey(item)]),
+              ];
+        return ExploreCarousel(
+          movies: movies,
+          scrollController: _scrollController,
+          lightweightEffects: isTv,
+          onNavigateUp: () => _firstActionFocusNode.requestFocus(),
+          onControllerReady: (c) => setState(() => _carouselController = c),
+          onTap: (item) {
+            DetailsRoute(
+              $extra: DetailsRouteExtra(item: item),
+            ).push<void>(context);
+          },
+        );
+      },
+    );
+  }
+
+  static MultimediaItem _applyHeroArtwork(
+    MultimediaItem item,
+    ResolvedHeroArtwork? artwork,
+  ) {
+    if (artwork == null || artwork.isEmpty) return item;
+    final nextBanner =
+        (artwork.bannerUrl != null && artwork.bannerUrl!.isNotEmpty)
+        ? artwork.bannerUrl
+        : item.bannerUrl;
+    final nextLogo =
+        (item.logoUrl == null || item.logoUrl!.isEmpty) &&
+            artwork.logoUrl != null &&
+            artwork.logoUrl!.isNotEmpty
+        ? artwork.logoUrl
+        : item.logoUrl;
+    if (nextBanner == item.bannerUrl && nextLogo == item.logoUrl) return item;
+    return item.copyWith(bannerUrl: nextBanner, logoUrl: nextLogo);
   }
 
   Widget _withGradientEdgeHint(Widget scrollView) {

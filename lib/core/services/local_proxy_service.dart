@@ -46,8 +46,12 @@ class LocalProxyService {
   LocalProxyService({
     HttpClient Function()? httpClientFactory,
     InternetAddress? bindAddress,
+    Duration upstreamBodyIdleTimeout = const Duration(seconds: 15),
+    int maxConcurrentRequests = 16,
   }) : _httpClientFactory = httpClientFactory ?? HttpClient.new,
-       _bindAddress = bindAddress ?? InternetAddress.loopbackIPv4;
+       _bindAddress = bindAddress ?? InternetAddress.loopbackIPv4,
+       _upstreamBodyIdleTimeout = upstreamBodyIdleTimeout,
+       _maxConcurrentRequests = maxConcurrentRequests;
 
   static final LocalProxyService _instance = LocalProxyService();
 
@@ -55,12 +59,17 @@ class LocalProxyService {
 
   final HttpClient Function() _httpClientFactory;
   final InternetAddress _bindAddress;
+  final Duration _upstreamBodyIdleTimeout;
+  final int _maxConcurrentRequests;
+
+  int _activeRequests = 0;
 
   HttpServer? _server;
   int _serverPort = 0;
   final Map<String, String> _playlists = {};
 
   static const int _maxPlaylists = 50;
+  static const int _maxCencResponseBytes = 32 * 1024 * 1024; // 32 MB
 
   /// Bound the upstream so a stuck CDN can't freeze the player UI
   /// indefinitely (audit B4). These cover the long tail of slow but
@@ -429,8 +438,21 @@ class LocalProxyService {
     }
     final res = await _fetchWithRedirects(client, req, url, null);
     if (res.statusCode >= 400) return null;
+    if (res.contentLength > _maxCencResponseBytes) {
+      await res.drain<void>().catchError((_) {});
+      throw StateError(
+        'CENC upstream response too large: ${res.contentLength} bytes',
+      );
+    }
     final builder = BytesBuilder(copy: false);
-    await for (final chunk in res) {
+    var totalBytes = 0;
+    await for (final chunk in res.timeout(_upstreamBodyIdleTimeout)) {
+      totalBytes += chunk.length;
+      if (totalBytes > _maxCencResponseBytes) {
+        throw StateError(
+          'CENC upstream response exceeded $_maxCencResponseBytes bytes',
+        );
+      }
       builder.add(chunk);
     }
     return builder.takeBytes();
@@ -457,31 +479,42 @@ class LocalProxyService {
         return;
       }
 
-      final path = request.uri.path;
-
-      // PROXY HANDLER
-      if (path == '/proxy') {
-        await _handleProxyRequest(request);
+      if (_activeRequests >= _maxConcurrentRequests) {
+        request.response.statusCode = HttpStatus.serviceUnavailable;
+        unawaited(request.response.close());
         return;
       }
 
-      // ENCRYPTED DASH HANDLER
-      // libVLC cannot decrypt CENC on any build we ship, so encrypted DASH is
-      // decrypted here and handed to the engine as plaintext.
-      if (path == '/cenc') {
-        await _handleCencRequest(request);
-        return;
-      }
+      _activeRequests++;
+      try {
+        final path = request.uri.path;
 
-      // M3U8 HANDLER
-      // Expected path: /<uuid>.m3u8
-      if (path.length > 1 && path.endsWith('.m3u8')) {
-        await _handlePlaylistRequest(request, path);
-        return;
-      }
+        // PROXY HANDLER
+        if (path == '/proxy') {
+          await _handleProxyRequest(request);
+          return;
+        }
 
-      request.response.statusCode = HttpStatus.notFound;
-      unawaited(request.response.close());
+        // ENCRYPTED DASH HANDLER
+        // libVLC cannot decrypt CENC on any build we ship, so encrypted DASH is
+        // decrypted here and handed to the engine as plaintext.
+        if (path == '/cenc') {
+          await _handleCencRequest(request);
+          return;
+        }
+
+        // M3U8 HANDLER
+        // Expected path: /<uuid>.m3u8
+        if (path.length > 1 && path.endsWith('.m3u8')) {
+          await _handlePlaylistRequest(request, path);
+          return;
+        }
+
+        request.response.statusCode = HttpStatus.notFound;
+        unawaited(request.response.close());
+      } finally {
+        _activeRequests--;
+      }
     } catch (e) {
       if (kDebugMode) debugPrint("LocalProxyService: Server Error: $e");
       try {
@@ -787,13 +820,84 @@ class LocalProxyService {
           options,
         );
       } else {
-        // Pipe binary data (segments, keys, etc.)
-        await response.pipe(request.response);
+        // Pipe binary data (segments, keys, etc.) with idle timeout and
+        // downstream cancellation propagation.
+        await _pipeResponse(response, request.response);
       }
     } catch (e) {
       if (kDebugMode) debugPrint("LocalProxyService: Proxy Request Error: $e");
-      request.response.statusCode = HttpStatus.badGateway;
-      await request.response.close();
+      try {
+        request.response.statusCode = HttpStatus.badGateway;
+      } catch (_) {}
+      try {
+        await request.response.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _pipeResponse(
+    HttpClientResponse upstream,
+    HttpResponse downstream,
+  ) async {
+    downstream.bufferOutput = false;
+    final completer = Completer<void>();
+    late final StreamSubscription<List<int>> sub;
+    var downstreamDone = false;
+
+    void finish([Object? error, StackTrace? st]) {
+      if (completer.isCompleted) return;
+      if (error != null) {
+        completer.completeError(error, st ?? StackTrace.current);
+      } else {
+        completer.complete();
+      }
+    }
+
+    void onDownstreamDone() {
+      downstreamDone = true;
+      unawaited(sub.cancel().catchError((_) {}));
+      finish();
+    }
+
+    sub = upstream
+        .timeout(_upstreamBodyIdleTimeout)
+        .listen(
+          (chunk) {
+            if (downstreamDone) return;
+            try {
+              downstream.add(chunk);
+            } catch (e, st) {
+              downstreamDone = true;
+              unawaited(sub.cancel().catchError((_) {}));
+              finish(e, st);
+            }
+          },
+          onError: (Object error, StackTrace st) {
+            unawaited(sub.cancel().catchError((_) {}));
+            finish(error, st);
+          },
+          onDone: () {
+            finish();
+          },
+          cancelOnError: true,
+        );
+
+    unawaited(
+      downstream.done.then<void>(
+        (_) => onDownstreamDone(),
+        onError: (Object _) => onDownstreamDone(),
+      ),
+    );
+
+    try {
+      await completer.future;
+    } finally {
+      await sub.cancel().catchError((_) {});
+      if (!downstreamDone) {
+        try {
+          await downstream.close();
+        } catch (_) {}
+      }
     }
   }
 
@@ -941,7 +1045,9 @@ class LocalProxyService {
     Map<String, String> stickyHeaders,
     ProxyOptions? options,
   ) async {
-    final contentBytes = await sourceResponse.toList();
+    final contentBytes = await sourceResponse
+        .timeout(_upstreamBodyIdleTimeout)
+        .toList();
     final allBytes = contentBytes.expand((x) => x).toList();
 
     if (!_isValidM3u8(allBytes)) {

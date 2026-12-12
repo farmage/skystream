@@ -5,6 +5,7 @@
 // standing in for the CDN, so the assertions are about what the proxy puts on
 // the wire: how many connections it opens, and whether it will talk to a
 // server whose certificate does not validate.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -313,6 +314,168 @@ void main() {
         1,
         reason: 'manifest refreshes must not each cost a handshake',
       );
+    });
+  });
+
+  group('resource control', () {
+    test('upstream body stall mid-stream triggers upstreamBodyIdleTimeout and '
+        'terminates cleanly', () async {
+      final upstreamDone = Completer<void>();
+      final cdn = await origin((request) async {
+        request.response
+          ..statusCode = 200
+          ..bufferOutput = false
+          ..headers.contentType = ContentType('video', 'mp2t')
+          ..add(utf8.encode('first-chunk-'));
+        await request.response.flush();
+        // Stall indefinitely without closing the response.
+        await upstreamDone.future.timeout(
+          const Duration(seconds: 5),
+          onTimeout: () {},
+        );
+        try {
+          await request.response.close();
+        } catch (_) {}
+      });
+
+      proxy = LocalProxyService(
+        upstreamBodyIdleTimeout: const Duration(milliseconds: 150),
+      );
+      await proxy.startServer();
+
+      final client = HttpClient();
+      try {
+        final req = await client.getUrl(
+          Uri.parse(proxy.getProxyUrl('http://127.0.0.1:${cdn.port}/stall.ts')),
+        );
+        final res = await req.close();
+        expect(res.statusCode, 200);
+        // Should terminate cleanly within timeout instead of hanging.
+        final received = await res
+            .transform(utf8.decoder)
+            .join()
+            .timeout(const Duration(seconds: 2));
+        expect(received, 'first-chunk-');
+      } finally {
+        if (!upstreamDone.isCompleted) upstreamDone.complete();
+        client.close(force: true);
+      }
+    });
+
+    test('downstream client abort cancels upstream stream promptly', () async {
+      final upstreamCancelled = Completer<void>();
+      final serverSocket = await ServerSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() => serverSocket.close());
+
+      serverSocket.listen((socket) {
+        late final Timer timer;
+        void markCancelled() {
+          timer.cancel();
+          if (!upstreamCancelled.isCompleted) {
+            upstreamCancelled.complete();
+          }
+        }
+
+        socket.listen(
+          (_) {},
+          onDone: markCancelled,
+          onError: (_) => markCancelled(),
+        );
+        socket.add(
+          utf8.encode(
+            'HTTP/1.1 200 OK\r\n'
+            'Content-Type: video/mp2t\r\n'
+            'Content-Length: 1048576\r\n'
+            '\r\n'
+            'initial-bytes',
+          ),
+        );
+        timer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+          try {
+            socket.add(utf8.encode('chunk'));
+          } catch (_) {
+            markCancelled();
+          }
+        });
+      });
+
+      proxy = LocalProxyService(
+        upstreamBodyIdleTimeout: const Duration(seconds: 10),
+      );
+      await proxy.startServer();
+
+      final client = HttpClient();
+      try {
+        final req = await client.getUrl(
+          Uri.parse(
+            proxy.getProxyUrl(
+              'http://127.0.0.1:${serverSocket.port}/stream.ts',
+            ),
+          ),
+        );
+        final res = await req.close();
+        expect(res.statusCode, 200);
+        // Read first chunk then abort the downstream connection.
+        await res.first;
+      } finally {
+        client.close(force: true);
+      }
+
+      await upstreamCancelled.future.timeout(
+        const Duration(seconds: 2),
+        onTimeout: () => fail('upstream stream was not cancelled promptly'),
+      );
+    });
+
+    test('concurrent requests exceeding maxConcurrentRequests get 503',
+        () async {
+      final releaseUpstream = Completer<void>();
+      final firstReached = Completer<void>();
+      final secondReached = Completer<void>();
+      var upstreamHits = 0;
+
+      final cdn = await origin((request) async {
+        upstreamHits++;
+        if (upstreamHits == 1 && !firstReached.isCompleted) {
+          firstReached.complete();
+        } else if (upstreamHits == 2 && !secondReached.isCompleted) {
+          secondReached.complete();
+        }
+        await releaseUpstream.future;
+        request.response
+          ..statusCode = 200
+          ..headers.contentLength = 2
+          ..add(utf8.encode('ok'));
+        await request.response.close();
+      });
+
+      proxy = LocalProxyService(maxConcurrentRequests: 2);
+      await proxy.startServer();
+
+      final f1 = _get(
+        proxy.getProxyUrl('http://127.0.0.1:${cdn.port}/slow1.ts'),
+      );
+      final f2 = _get(
+        proxy.getProxyUrl('http://127.0.0.1:${cdn.port}/slow2.ts'),
+      );
+
+      await Future.wait([firstReached.future, secondReached.future]);
+
+      // Third concurrent request must be rejected immediately with 503
+      // without hitting upstream.
+      final excess = await _get(
+        proxy.getProxyUrl('http://127.0.0.1:${cdn.port}/excess.ts'),
+      );
+      expect(excess.status, HttpStatus.serviceUnavailable);
+      expect(upstreamHits, 2);
+
+      releaseUpstream.complete();
+      final results = await Future.wait([f1, f2]);
+      expect(results[0].status, 200);
+      expect(results[1].status, 200);
     });
   });
 }
