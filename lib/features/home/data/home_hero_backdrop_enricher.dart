@@ -241,18 +241,16 @@ class HomeHeroBackdropEnricher {
       if (banner == null || banner.isEmpty || banner == c.posterUrl.trim()) {
         continue;
       }
+      if (year != null) {
+        if (c.year == null || (c.year! - year).abs() > 1) {
+          continue;
+        }
+      }
       final isSeries = _isSeriesType(c.contentType);
       var score = 0;
       if (isSeries == wantSeries) score += 10;
       if (year != null && c.year != null) {
-        final diff = (c.year! - year).abs();
-        if (diff == 0) {
-          score += 20;
-        } else if (diff == 1) {
-          score += 12;
-        } else if (diff > 3) {
-          score -= 10;
-        }
+        score += (c.year! == year) ? 20 : 12;
       }
       if (score > bestScore) {
         bestScore = score;
@@ -307,16 +305,14 @@ class HomeHeroBackdropEnricher {
 
       final releaseInfo = (raw['releaseInfo'] ?? raw['year'])?.toString() ?? '';
       final parsedYear = _parseFirstYear(releaseInfo);
+      if (year != null) {
+        if (parsedYear == null || (parsedYear - year).abs() > 1) {
+          continue;
+        }
+      }
       var score = 10 - i; // Slight preference for higher-ranked hit
       if (year != null && parsedYear != null) {
-        final diff = (parsedYear - year).abs();
-        if (diff == 0) {
-          score += 25;
-        } else if (diff == 1) {
-          score += 15;
-        } else if (diff > 3) {
-          score -= 15;
-        }
+        score += (parsedYear == year) ? 25 : 15;
       }
 
       if (score > bestScore) {
@@ -324,7 +320,7 @@ class HomeHeroBackdropEnricher {
         bestId = id;
       }
     }
-    return bestScore > -10 ? bestId : null;
+    return bestId;
   }
 
   Future<String?> _resolveImdbIdViaImdbSuggest(
@@ -390,8 +386,20 @@ class HomeHeroBackdropEnricher {
       final isMovieHit =
           qid == 'movie' ||
           qid == 'feature' ||
+          qid == 'short' ||
+          qid == 'tvshort' ||
           qid.contains('tvmovie') ||
-          qid.contains('tv movie');
+          qid.contains('tv movie') ||
+          qid.contains('tv short');
+
+      final hitYear = raw['y'] is int
+          ? raw['y'] as int
+          : int.tryParse(raw['y']?.toString() ?? '');
+      if (year != null) {
+        if (hitYear == null || (hitYear - year).abs() > 1) {
+          continue;
+        }
+      }
 
       var score = 10 - i;
       if (wantSeries && isSeriesHit) {
@@ -404,18 +412,8 @@ class HomeHeroBackdropEnricher {
         score -= 6;
       }
 
-      final hitYear = raw['y'] is int
-          ? raw['y'] as int
-          : int.tryParse(raw['y']?.toString() ?? '');
       if (year != null && hitYear != null) {
-        final diff = (hitYear - year).abs();
-        if (diff == 0) {
-          score += 25;
-        } else if (diff == 1) {
-          score += 15;
-        } else if (diff > 3) {
-          score -= 15;
-        }
+        score += (hitYear == year) ? 25 : 15;
       }
 
       if (score > bestScore) {
@@ -424,7 +422,7 @@ class HomeHeroBackdropEnricher {
       }
     }
 
-    return bestScore > -10 ? bestId : null;
+    return bestId;
   }
 
   Future<ResolvedHeroArtwork> _verifyMetahubArtwork(String ttId) async {

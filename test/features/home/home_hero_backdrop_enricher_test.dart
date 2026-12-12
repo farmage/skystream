@@ -213,6 +213,50 @@ void main() {
       },
     );
 
+    test(
+      'strict year gate rejects wrong-year Cinemeta hits and matches IMDb short',
+      () {
+        final cinemetaWrongYear = [
+          {
+            'id': 'tt0387925',
+            'name': 'Chestnut: Hero of Central Park',
+            'releaseInfo': '2004',
+          },
+          {'id': 'tt2016894', 'name': 'Ek Tha Tiger', 'releaseInfo': '2012'},
+        ];
+        expect(
+          HomeHeroBackdropEnricher.pickBestCinemetaImdbId(
+            cinemetaWrongYear,
+            year: 1982,
+          ),
+          isNull,
+        );
+
+        final imdbHits = [
+          {
+            'id': 'tt0387925',
+            'l': 'Chestnut: Hero of Central Park',
+            'qid': 'movie',
+            'y': 2004,
+          },
+          {
+            'id': 'tt0216434',
+            'l': 'Once Upon a Time there Lived a Dog',
+            'qid': 'short',
+            'y': 1982,
+          },
+        ];
+        expect(
+          HomeHeroBackdropEnricher.pickBestImdbSuggestId(
+            imdbHits,
+            wantSeries: false,
+            year: 1982,
+          ),
+          'tt0216434',
+        );
+      },
+    );
+
     test('skips items that already have a dedicated bannerUrl', () async {
       final adapter = _StubAdapter((_) async => _emptyBody(status: 500));
       final dio = Dio()..httpClientAdapter = adapter;
