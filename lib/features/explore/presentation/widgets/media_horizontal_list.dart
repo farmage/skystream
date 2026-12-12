@@ -298,6 +298,9 @@ class _MediaHorizontalListState extends State<MediaHorizontalList> {
                       title: itemTitle,
                       heroTag: uniqueTag,
                       isPortrait: _isPortrait,
+                      year: item.year,
+                      ratings: item.cardRatings,
+                      itemUrl: item.url,
                       onTap: () {
                         if (widget.onTap != null) {
                           widget.onTap!(item);

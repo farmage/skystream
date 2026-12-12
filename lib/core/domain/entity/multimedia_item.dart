@@ -174,6 +174,54 @@ class SeasonName {
   };
 }
 
+class CardRatings {
+  final double? imdb;
+  final double? kinopoisk;
+  final double? hdrezka;
+  final double? generic;
+
+  const CardRatings({
+    this.imdb,
+    this.kinopoisk,
+    this.hdrezka,
+    this.generic,
+  });
+
+  static const CardRatings empty = CardRatings();
+
+  bool get hasSourceRatings =>
+      (imdb != null && imdb! > 0) ||
+      (kinopoisk != null && kinopoisk! > 0) ||
+      (hdrezka != null && hdrezka! > 0);
+
+  bool get hasAny => hasSourceRatings || (generic != null && generic! > 0);
+
+  CardRatings merge(CardRatings? other) {
+    if (other == null) return this;
+    return CardRatings(
+      imdb: (imdb != null && imdb! > 0) ? imdb : other.imdb,
+      kinopoisk: (kinopoisk != null && kinopoisk! > 0)
+          ? kinopoisk
+          : other.kinopoisk,
+      hdrezka: (hdrezka != null && hdrezka! > 0) ? hdrezka : other.hdrezka,
+      generic: (generic != null && generic! > 0) ? generic : other.generic,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CardRatings &&
+          runtimeType == other.runtimeType &&
+          imdb == other.imdb &&
+          kinopoisk == other.kinopoisk &&
+          hdrezka == other.hdrezka &&
+          generic == other.generic;
+
+  @override
+  int get hashCode => Object.hash(imdb, kinopoisk, hdrezka, generic);
+}
+
 class MultimediaItem {
   static final _unescape = HtmlUnescape();
   final String title;
@@ -190,6 +238,9 @@ class MultimediaItem {
   // New parity fields
   final int? year;
   final double? score;
+  final double? imdbRating;
+  final double? kpRating;
+  final double? rezkaRating;
   final int? duration;
   final ShowStatus status;
   final List<String>? tags;
@@ -249,6 +300,9 @@ class MultimediaItem {
     this.headers,
     this.year,
     this.score,
+    this.imdbRating,
+    this.kpRating,
+    this.rezkaRating,
     this.duration,
     this.status = ShowStatus.unknown,
     this.tags,
@@ -334,6 +388,9 @@ class MultimediaItem {
           : null,
       year: json['year'] as int?,
       score: (json['score'] as num?)?.toDouble(),
+      imdbRating: (json['imdbRating'] as num?)?.toDouble(),
+      kpRating: (json['kpRating'] as num?)?.toDouble(),
+      rezkaRating: (json['rezkaRating'] as num?)?.toDouble(),
       duration: json['duration'] as int?,
       status: _parseShowStatus(json['status'] ?? json['showStatus']),
       tags: json['tags'] != null
@@ -541,6 +598,16 @@ class MultimediaItem {
   double get voteAverage => score ?? 0.0;
   String get genresStr => tags?.join(' | ') ?? '';
 
+  CardRatings? get cardRatings {
+    final ratings = CardRatings(
+      imdb: imdbRating,
+      kinopoisk: kpRating,
+      hdrezka: rezkaRating,
+      generic: score,
+    );
+    return ratings.hasAny ? ratings : null;
+  }
+
   MultimediaItem copyWith({
     String? title,
     String? url,
@@ -554,6 +621,9 @@ class MultimediaItem {
     Map<String, String>? headers,
     int? year,
     double? score,
+    double? imdbRating,
+    double? kpRating,
+    double? rezkaRating,
     int? duration,
     ShowStatus? status,
     List<String>? tags,
@@ -593,6 +663,9 @@ class MultimediaItem {
       headers: headers ?? this.headers,
       year: year ?? this.year,
       score: score ?? this.score,
+      imdbRating: imdbRating ?? this.imdbRating,
+      kpRating: kpRating ?? this.kpRating,
+      rezkaRating: rezkaRating ?? this.rezkaRating,
       duration: duration ?? this.duration,
       status: status ?? this.status,
       tags: tags ?? this.tags,
@@ -635,6 +708,9 @@ class MultimediaItem {
       'headers': headers,
       'year': year,
       'score': score,
+      'imdbRating': imdbRating,
+      'kpRating': kpRating,
+      'rezkaRating': rezkaRating,
       'duration': duration,
       'status': status.name,
       'tags': tags,

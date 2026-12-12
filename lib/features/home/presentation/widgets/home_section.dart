@@ -85,6 +85,9 @@ class _HomeSectionState extends ConsumerState<HomeSection> {
                             '',
                         title: item.title,
                         heroTag: 'home_${item.url}_$index',
+                        year: item.year,
+                        ratings: item.cardRatings,
+                        itemUrl: item.url,
                         onTap: () =>
                             DetailsRoute($extra: DetailsRouteExtra(item: item))
                                 .push<void>(context),

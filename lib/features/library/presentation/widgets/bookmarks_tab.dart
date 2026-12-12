@@ -197,6 +197,9 @@ class _BookmarksTabState extends ConsumerState<BookmarksTab>
                 '',
             title: item.title,
             heroTag: 'lib_bookmark_${item.url}_$index',
+            year: item.year,
+            ratings: item.cardRatings,
+            itemUrl: item.url,
             onTap: () => _openDetails(item),
           );
         },

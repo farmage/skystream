@@ -150,6 +150,9 @@ class _SearchResultSectionState extends ConsumerState<SearchResultSection> {
                           ),
                           title: item.title,
                           heroTag: uniqueTag,
+                          year: item.year,
+                          ratings: item.cardRatings,
+                          itemUrl: item.url,
                           focusNode: rIndex == 0
                               ? widget.firstCardFocusNode
                               : null,

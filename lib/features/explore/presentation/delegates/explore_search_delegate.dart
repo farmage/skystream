@@ -588,6 +588,9 @@ class _SearchResultsGridState extends ConsumerState<_SearchResultsGrid> {
           imageUrl: imageUrl,
           title: title,
           heroTag: uniqueTag,
+          year: item.year,
+          ratings: item.cardRatings,
+          itemUrl: item.url,
           onTap: () {
             _navigateToItem(
               context,

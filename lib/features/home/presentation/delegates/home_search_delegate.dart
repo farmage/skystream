@@ -463,6 +463,9 @@ class _HomeSearchResultsState extends ConsumerState<_HomeSearchResults> {
           imageUrl: AppImageFallbacks.poster(item.posterUrl, label: item.title),
           title: item.title,
           heroTag: uniqueTag,
+          year: item.year,
+          ratings: item.cardRatings,
+          itemUrl: item.url,
           onTap: () =>
               DetailsRoute($extra: DetailsRouteExtra(item: item))
                   .push<void>(context),
