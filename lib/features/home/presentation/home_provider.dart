@@ -3,11 +3,13 @@ import 'dart:io';
 
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
+import '../../../../core/domain/entity/multimedia_item.dart';
 import '../../../../core/extensions/extension_manager.dart';
 import '../../../../core/storage/storage_service.dart';
 import '../../../../core/extensions/base_provider.dart';
 import '../../../../core/network/clearance/clearance.dart';
 import '../../../../core/network/clearance/site_checks.dart';
+import '../data/home_hero_backdrop_enricher.dart';
 
 import './home_state.dart';
 
@@ -74,11 +76,38 @@ class HomeData extends _$HomeData {
         return;
       }
       state = HomeSuccess(items);
+      unawaited(_enrichHeroBackdrops(token, items));
     } catch (e) {
       if (!_isCurrent(token)) return;
       // A dead network must still reach the localized offline page rather than
       // a raw exception string, which is all the probe used to buy us.
       state = _looksOffline(e) ? const HomeOffline() : HomeError(e.toString());
+    }
+  }
+
+  Future<void> _enrichHeroBackdrops(
+    int token,
+    Map<String, List<MultimediaItem>> items,
+  ) async {
+    if (items.isEmpty) return;
+    final heroKey = items.containsKey('Trending')
+        ? 'Trending'
+        : items.keys.first;
+    final heroItems = items[heroKey];
+    if (heroItems == null || heroItems.isEmpty) return;
+    if (!heroItems.take(7).any(HomeHeroBackdropEnricher.needsBackdrop)) {
+      return;
+    }
+
+    try {
+      final enricher = ref.read(homeHeroBackdropEnricherProvider);
+      final enriched = await enricher.enrichHeroItems(heroItems, maxItems: 7);
+      if (enriched == null || !_isCurrent(token)) return;
+      final nextData = Map<String, List<MultimediaItem>>.from(items);
+      nextData[heroKey] = enriched;
+      state = HomeSuccess(nextData);
+    } catch (_) {
+      // Backdrop enrichment is best-effort; never fail Home on lookup errors.
     }
   }
 

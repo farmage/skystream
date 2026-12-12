@@ -1,3 +1,5 @@
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
@@ -553,6 +555,10 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
     required ThemeData theme,
   }) {
     final imageUrl = movie.backdropImageUrl;
+    final hasDedicatedBackdrop =
+        movie.bannerUrl != null &&
+        movie.bannerUrl!.trim().isNotEmpty &&
+        movie.bannerUrl!.trim() != movie.posterUrl.trim();
     final title = movie.title;
 
     const bleed = 60.0;
@@ -575,26 +581,75 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
             // which matters because a decode bound that changed per frame
             // would be a new image-cache key per frame.
             child: LayoutBuilder(
-              builder: (context, constraints) => CachedNetworkImage(
-                imageUrl: imageUrl,
-                fit: BoxFit.cover,
-                // TV and desktop fetch `original` backdrops (tmdb_config.dart
-                // :78-80) — 1920x1080 at best, 3840x2160 for popular titles,
-                // i.e. 8.3-33 MB decoded each, seven of them cycling every
-                // 5 s against a 50 MB image cache. Bound to what is painted.
-                memCacheWidth: ImageUtils.coverDecodeWidth(
-                  context,
-                  width: constraints.maxWidth,
-                  height: constraints.maxHeight,
-                  sourceAspectRatio: ImageUtils.backdropAspectRatio,
-                ),
-                placeholder: (context, url) =>
-                    Container(color: theme.colorScheme.surfaceContainerHighest),
-                errorWidget: (_, _, _) =>
-                    ThumbnailErrorPlaceholder(label: title, isBackdrop: true),
-              ),
+              builder: (context, constraints) {
+                final bgImage = CachedNetworkImage(
+                  imageUrl: imageUrl,
+                  fit: BoxFit.cover,
+                  // TV and desktop fetch `original` backdrops (tmdb_config.dart
+                  // :78-80) — 1920x1080 at best, 3840x2160 for popular titles,
+                  // i.e. 8.3-33 MB decoded each, seven of them cycling every
+                  // 5 s against a 50 MB image cache. Bound to what is painted.
+                  memCacheWidth: ImageUtils.coverDecodeWidth(
+                    context,
+                    width: constraints.maxWidth,
+                    height: constraints.maxHeight,
+                    sourceAspectRatio: ImageUtils.backdropAspectRatio,
+                  ),
+                  placeholder: (context, url) => Container(
+                    color: theme.colorScheme.surfaceContainerHighest,
+                  ),
+                  errorWidget: (_, _, _) =>
+                      ThumbnailErrorPlaceholder(label: title, isBackdrop: true),
+                );
+                if (hasDedicatedBackdrop) return bgImage;
+                // Fallback when a provider only supplies a vertical 2:3 poster:
+                // soften it into a darkened ambient backdrop instead of a
+                // pixelated zoomed-in crop.
+                return ImageFiltered(
+                  imageFilter: ImageFilter.blur(sigmaX: 26, sigmaY: 26),
+                  child: ColorFiltered(
+                    colorFilter: ColorFilter.mode(
+                      Colors.black.withValues(alpha: 0.35),
+                      BlendMode.darken,
+                    ),
+                    child: bgImage,
+                  ),
+                );
+              },
             ),
           ),
+
+          // 1.5. Crisp framed 2:3 poster card on wide screens when no
+          // widescreen backdrop exists yet.
+          if (!hasDedicatedBackdrop && isDesktop && movie.posterUrl.isNotEmpty)
+            Positioned(
+              right: 48,
+              top: 28,
+              bottom: 44,
+              child: AspectRatio(
+                aspectRatio: 2 / 3,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.55),
+                        blurRadius: 24,
+                        offset: const Offset(0, 10),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: CachedNetworkImage(
+                      imageUrl: movie.posterUrl,
+                      fit: BoxFit.cover,
+                      errorWidget: (_, _, _) => const SizedBox.shrink(),
+                    ),
+                  ),
+                ),
+              ),
+            ),
 
           // 2. Parallax Gradients
           Positioned(
@@ -657,7 +712,9 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
           // 3. Content
           Positioned(
             left: 24,
-            right: 24,
+            right: (!hasDedicatedBackdrop && isDesktop && movie.posterUrl.isNotEmpty)
+                ? 320
+                : 24,
             bottom: 48,
             child: Transform.translate(
               offset: Offset(0, contentOffset),
