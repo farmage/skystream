@@ -842,6 +842,7 @@ class DownloadService {
   Future<File?> getDownloadedFile(
     MultimediaItem item, {
     Episode? episode,
+    String? variantId,
   }) async {
     final directoryPath = await getDownloadPath(
       item,
@@ -869,11 +870,187 @@ class DownloadService {
     for (final ext in extensions) {
       final file = File(p.join(directoryPath, '$baseName$ext'));
       if (await file.exists()) {
+        if (variantId != null && variantId.isNotEmpty) {
+          final matchesVariant = await _matchesDownloadVariant(
+            item,
+            episode: episode,
+            variantId: variantId,
+            filePath: file.path,
+          );
+          if (!matchesVariant) return null;
+        }
         return file;
       }
     }
 
     return null;
+  }
+
+  @visibleForTesting
+  static bool isSameDownloadTarget({
+    required MultimediaItem item,
+    Episode? episode,
+    required Map<String, dynamic> metadata,
+    String? filePath,
+    String? recordFilePath,
+    String? trackingUrl,
+  }) {
+    final rawItem = metadata['item'];
+    if (rawItem is! Map) return false;
+
+    final savedUrl = rawItem['url']?.toString();
+    final savedVariantTitleId = rawItem['variantTitleId']?.toString();
+    final rawEp = metadata['episode'];
+    final savedEpUrl = rawEp is Map ? rawEp['url']?.toString() : null;
+
+    final samePath =
+        filePath != null &&
+        filePath.isNotEmpty &&
+        recordFilePath != null &&
+        recordFilePath.isNotEmpty &&
+        p.equals(filePath, recordFilePath);
+
+    final sameItemUrl =
+        savedUrl != null && savedUrl.isNotEmpty && savedUrl == item.url;
+    final sameVariantTitleId =
+        item.variantTitleId != null &&
+        item.variantTitleId!.isNotEmpty &&
+        savedVariantTitleId != null &&
+        savedVariantTitleId.isNotEmpty &&
+        savedVariantTitleId == item.variantTitleId;
+    final sameTitle = sameItemUrl || sameVariantTitleId;
+
+    if (item.contentType == MultimediaContentType.movie) {
+      return samePath || sameTitle;
+    }
+
+    if (episode == null) {
+      return samePath || sameTitle;
+    }
+
+    final sameEpUrl =
+        savedEpUrl != null && savedEpUrl.isNotEmpty && savedEpUrl == episode.url;
+    final sameTrackingUrl =
+        trackingUrl != null &&
+        trackingUrl.isNotEmpty &&
+        trackingUrl == episode.url;
+    final savedSeason = rawEp is Map
+        ? (rawEp['season'] as num?)?.toInt() ??
+              int.tryParse(rawEp['season']?.toString() ?? '')
+        : null;
+    final savedEpisode = rawEp is Map
+        ? (rawEp['episode'] as num?)?.toInt() ??
+              int.tryParse(rawEp['episode']?.toString() ?? '')
+        : null;
+    final sameLogicalEpisode =
+        savedSeason != null &&
+        savedEpisode != null &&
+        savedSeason == episode.season &&
+        savedEpisode == episode.episode;
+
+    return samePath ||
+        (sameTitle && (sameEpUrl || sameTrackingUrl || sameLogicalEpisode));
+  }
+
+  @visibleForTesting
+  static bool matchesDownloadVariantRecords({
+    required MultimediaItem item,
+    Episode? episode,
+    required String? variantId,
+    required Iterable<DownloadVariantCandidate> records,
+    String? filePath,
+  }) {
+    if (variantId == null || variantId.isEmpty) {
+      return true;
+    }
+
+    var sawVariantMismatch = false;
+    for (final candidate in records) {
+      final isSameTarget = isSameDownloadTarget(
+        item: item,
+        episode: episode,
+        metadata: candidate.metadata,
+        filePath: filePath,
+        recordFilePath: candidate.recordFilePath,
+        trackingUrl: candidate.trackingUrl,
+      );
+      if (!isSameTarget) continue;
+
+      final rawItem = candidate.metadata['item'];
+      final savedVariant =
+          rawItem is Map ? rawItem['selectedVariantId']?.toString() : null;
+      if (savedVariant != null &&
+          savedVariant.isNotEmpty &&
+          savedVariant == variantId) {
+        return true;
+      }
+      sawVariantMismatch = true;
+    }
+
+    return !sawVariantMismatch;
+  }
+
+  Future<bool> _matchesDownloadVariant(
+    MultimediaItem item, {
+    Episode? episode,
+    required String? variantId,
+    String? filePath,
+  }) async {
+    if (variantId == null || variantId.isEmpty) {
+      return true;
+    }
+    try {
+      final storage = _ref.read(storageServiceProvider);
+      final records = await FileDownloader().database.allRecords();
+      final candidates = <DownloadVariantCandidate>[];
+      for (final record in records) {
+        if (record.status != TaskStatus.complete) continue;
+        final trackingUrl = record.task.metaData.isNotEmpty
+            ? record.task.metaData
+            : record.task.url;
+        final metadata = await storage.getDownloadMetadata(record.task.taskId);
+        if (metadata == null) continue;
+
+        String? recordFilePath;
+        if (record.task.filename.isNotEmpty) {
+          if (record.task.baseDirectory == BaseDirectory.root &&
+              record.task.directory.isNotEmpty) {
+            recordFilePath = p.join(
+              record.task.directory,
+              record.task.filename,
+            );
+          } else {
+            try {
+              recordFilePath = await record.task.filePath();
+            } catch (_) {
+              if (record.task.directory.isNotEmpty) {
+                recordFilePath = p.join(
+                  record.task.directory,
+                  record.task.filename,
+                );
+              }
+            }
+          }
+        }
+
+        candidates.add(
+          DownloadVariantCandidate(
+            metadata: metadata,
+            recordFilePath: recordFilePath,
+            trackingUrl: trackingUrl,
+          ),
+        );
+      }
+
+      return matchesDownloadVariantRecords(
+        item: item,
+        episode: episode,
+        variantId: variantId,
+        records: candidates,
+        filePath: filePath,
+      );
+    } catch (_) {}
+    return true;
   }
 
   // Check if battery optimizations are ignored
@@ -977,4 +1154,17 @@ class DownloadMetadata {
     }
     return "${mb.toStringAsFixed(2)} MB";
   }
+}
+
+@visibleForTesting
+class DownloadVariantCandidate {
+  final Map<String, dynamic> metadata;
+  final String? recordFilePath;
+  final String? trackingUrl;
+
+  const DownloadVariantCandidate({
+    required this.metadata,
+    this.recordFilePath,
+    this.trackingUrl,
+  });
 }

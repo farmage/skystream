@@ -28,6 +28,30 @@ class ExtensionManager extends _$ExtensionManager {
   final Map<String, List<PluginSubProvider>> _dynamicProvidersMap = {};
   final Map<String, List<PluginSettingDefinition>> _dynamicSettingsMap = {};
   final Map<String, JsBasedProvider> _settingsProviders = {};
+  final Map<String, Completer<void>> _packageLocks = {};
+
+  Future<T> _serializedPackage<T>(
+    String packageName,
+    Future<T> Function() body,
+  ) async {
+    while (true) {
+      final pending = _packageLocks[packageName];
+      if (pending == null) break;
+      try {
+        await pending.future;
+      } catch (_) {}
+    }
+    final completer = Completer<void>();
+    _packageLocks[packageName] = completer;
+    try {
+      return await body();
+    } finally {
+      if (identical(_packageLocks[packageName], completer)) {
+        _packageLocks.remove(packageName);
+      }
+      if (!completer.isCompleted) completer.complete();
+    }
+  }
 
   List<PluginSubProvider> getProvidersForPlugin(ExtensionPlugin plugin) {
     final dynamicList = _dynamicProvidersMap[plugin.packageName];
@@ -331,12 +355,21 @@ class ExtensionManager extends _$ExtensionManager {
   /// Reloads a plugin, picking up preference changes (domain switch, provider toggles).
   Future<void> reloadPlugin(ExtensionPlugin plugin) async {
     if (_engine == null || _storageService == null) return;
-    _clearPluginRuntime(plugin.packageName);
-    _removeProvidersForPackage(plugin.packageName);
-    final loaded = await _loadPlugin(plugin);
-    for (final p in loaded) {
-      _addProvider(p);
-    }
+    await _serializedPackage(plugin.packageName, () async {
+      final isBundledAsset =
+          plugin.repositoryId == 'LocalAssets' &&
+          plugin.sourceUrl.startsWith('assets/');
+      if (!isBundledAsset) {
+        await _storageService!.deletePluginBytecode(plugin.packageName);
+      }
+      _clearPluginRuntime(plugin.packageName);
+      _unloadProvidersForPackage(plugin.packageName);
+      _removeProvidersForPackage(plugin.packageName);
+      final loaded = await _loadPlugin(plugin);
+      for (final p in loaded) {
+        _addProvider(p);
+      }
+    });
   }
 
   void runGC() {
@@ -344,8 +377,12 @@ class ExtensionManager extends _$ExtensionManager {
   }
 
   Future<void> updateCustomBaseUrl(String packageName, String? url) async {
-    final settings = ref.read(settingsRepositoryProvider);
-    await settings.setCustomBaseUrl(packageName, url);
+    await _serializedPackage(packageName, () async {
+      final settings = ref.read(settingsRepositoryProvider);
+      await settings.setCustomBaseUrl(packageName, url);
+      _clearSettingsRuntime(packageName);
+      await _storageService?.deletePluginBytecode(packageName);
+    });
   }
 
   /// Returns true if the user has enabled this sub-provider (default: true).
@@ -599,6 +636,19 @@ class ExtensionManager extends _$ExtensionManager {
       );
     } catch (_) {
       return null;
+    }
+  }
+
+  void _unloadProvidersForPackage(String packageName) {
+    for (final p in state) {
+      if (p is JsBasedProvider &&
+          (p.packageName == packageName ||
+              p.packageName.startsWith('$packageName::'))) {
+        final ns = p.namespace;
+        if (ns != null && ns.isNotEmpty) {
+          _engine?.unload(ns);
+        }
+      }
     }
   }
 

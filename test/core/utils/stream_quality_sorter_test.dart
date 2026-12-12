@@ -267,4 +267,109 @@ void main() {
       },
     );
   });
+
+  group('sortStreamsOnDemand', () {
+    StreamResult onDemandStream(
+      String label, {
+      int? quality,
+      String? qualityKey,
+      String? url,
+    }) => StreamResult(
+      url: url ?? 'https://cdn.test/${qualityKey ?? label}.mp4',
+      source: label,
+      providerName: 'Plugin',
+      quality: quality,
+      qualityKey: qualityKey,
+    );
+
+    test('distinguishes 1080p-ultra from plain 1080p', () {
+      final streams = [
+        onDemandStream('720p', quality: 720, qualityKey: '720p'),
+        onDemandStream('1080p', quality: 1080, qualityKey: '1080p'),
+        onDemandStream('1080p Ultra', quality: 1080, qualityKey: '1080p-ultra'),
+        onDemandStream('2160p', quality: 2160, qualityKey: '2160p'),
+      ];
+
+      final ultra = sortStreamsOnDemand(
+        streams,
+        preferredQualityKey: '1080p-ultra',
+      );
+      expect(
+        ultra.map((s) => s.qualityKey),
+        ['1080p-ultra', '1080p', '720p', '2160p'],
+      );
+
+      final plain = sortStreamsOnDemand(
+        streams,
+        preferredQualityKey: '1080p',
+      );
+      expect(
+        plain.map((s) => s.qualityKey),
+        ['1080p', '1080p-ultra', '720p', '2160p'],
+      );
+    });
+
+    test('missing 1080p-ultra falls back to 1080p then 720p without dropping rows', () {
+      final streams = [
+        onDemandStream('360p', quality: 360, qualityKey: '360p'),
+        onDemandStream('720p', quality: 720, qualityKey: '720p'),
+        onDemandStream('2160p', quality: 2160, qualityKey: '2160p'),
+        onDemandStream('1080p', quality: 1080, qualityKey: '1080p'),
+      ];
+
+      final sorted = sortStreamsOnDemand(
+        streams,
+        preferredQualityKey: '1080p-ultra',
+      );
+      expect(sorted, hasLength(4));
+      expect(sorted.map((s) => s.qualityKey), ['1080p', '720p', '360p', '2160p']);
+    });
+
+    test('missing 1080p falls back to nearest lower 720p before higher renditions', () {
+      final streams = [
+        onDemandStream('480p', quality: 480, qualityKey: '480p'),
+        onDemandStream('2160p', quality: 2160, qualityKey: '2160p'),
+        onDemandStream('720p', quality: 720, qualityKey: '720p'),
+        onDemandStream('Unknown server'),
+      ];
+
+      final sorted = sortStreamsOnDemand(
+        streams,
+        preferredQualityKey: '1080p',
+      );
+      expect(sorted, hasLength(4));
+      expect(
+        sorted.map((s) => s.qualityKey ?? s.source),
+        ['720p', '480p', '2160p', 'Unknown server'],
+      );
+    });
+
+    test('when nothing <= preferred exists, picks smallest higher rendition first and keeps unknown last', () {
+      final streams = [
+        onDemandStream('Unknown'),
+        onDemandStream('2160p', quality: 2160, qualityKey: '2160p'),
+        onDemandStream('1440p', quality: 1440, qualityKey: '1440p'),
+      ];
+
+      final sorted = sortStreamsOnDemand(
+        streams,
+        preferredQualityKey: '1080p',
+      );
+      expect(
+        sorted.map((s) => s.qualityKey ?? s.source),
+        ['1440p', '2160p', 'Unknown'],
+      );
+    });
+
+    test('preserves plugin order when no preference or fallback height is set', () {
+      final streams = [
+        onDemandStream('360p', quality: 360, qualityKey: '360p'),
+        onDemandStream('1080p', quality: 1080, qualityKey: '1080p'),
+        onDemandStream('720p', quality: 720, qualityKey: '720p'),
+      ];
+
+      final sorted = sortStreamsOnDemand(streams);
+      expect(sorted.map((s) => s.qualityKey), ['360p', '1080p', '720p']);
+    });
+  });
 }

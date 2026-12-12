@@ -276,6 +276,114 @@ List<StreamResult> sortStreamsByQuality(
   return indexed.map((e) => e.stream).toList();
 }
 
+int? _heightFromQualityKey(String? key) {
+  if (key == null) return null;
+  final lower = key.trim().toLowerCase();
+  if (lower.isEmpty) return null;
+  if (lower == '4k' || lower == 'uhd') return 2160;
+  if (lower == '2k' || lower == 'qhd') return 1440;
+  final match = RegExp(r'(\d{3,4})').firstMatch(lower);
+  if (match == null) return null;
+  final parsed = int.tryParse(match.group(1)!);
+  if (parsed == null || parsed < 144 || parsed > 4320) return null;
+  return parsed;
+}
+
+int? _tierHeight(_QualityTier tier) => switch (tier) {
+  _QualityTier.q360 => 360,
+  _QualityTier.q480 => 480,
+  _QualityTier.q720 => 720,
+  _QualityTier.q1080 => 1080,
+  _QualityTier.q1440 => 1440,
+  _QualityTier.q4k => 2160,
+  _QualityTier.unknown => null,
+};
+
+int? _onDemandHeightOf(StreamResult stream) {
+  final q = stream.quality;
+  if (q != null && q > 0) return q;
+  final fromKey = _heightFromQualityKey(stream.qualityKey);
+  if (fromKey != null) return fromKey;
+  if (q == 0) return null;
+  return _tierHeight(_detectTier(stream.source));
+}
+
+/// Orders [streams] for on-demand single-stream selection without dropping any
+/// rows.
+///
+/// Ranking when [preferredQualityKey] or [fallbackMaxHeight] is supplied:
+///   1. Exact [StreamResult.qualityKey] match
+///   2. Nearest lower rendition (descending)
+///   3. Smallest higher rendition (ascending)
+///   4. Unknown quality last (preserving original order)
+List<StreamResult> sortStreamsOnDemand(
+  List<StreamResult> streams, {
+  String? preferredQualityKey,
+  int? fallbackMaxHeight,
+}) {
+  if (streams.length <= 1) return streams;
+  final targetKey = preferredQualityKey?.trim().toLowerCase();
+  final hasTargetKey = targetKey != null && targetKey.isNotEmpty;
+  if (!hasTargetKey && fallbackMaxHeight == null) {
+    return streams;
+  }
+
+  int? targetHeight;
+  if (hasTargetKey) {
+    for (final s in streams) {
+      if (s.qualityKey?.trim().toLowerCase() == targetKey) {
+        targetHeight = _onDemandHeightOf(s);
+        if (targetHeight != null) break;
+      }
+    }
+    targetHeight ??=
+        _heightFromQualityKey(targetKey) ??
+        _tierHeight(_detectTier(targetKey)) ??
+        fallbackMaxHeight;
+  } else {
+    targetHeight = fallbackMaxHeight;
+  }
+
+  final indexed = streams.asMap().entries.map((e) {
+    final s = e.value;
+    final sKey = s.qualityKey?.trim().toLowerCase();
+    final exactMatch = hasTargetKey && sKey == targetKey;
+    final height = _onDemandHeightOf(s);
+    final int bucket;
+    final int secondary;
+    if (exactMatch) {
+      bucket = 0;
+      secondary = 0;
+    } else if (targetHeight == null) {
+      bucket = 1;
+      secondary = 0;
+    } else if (height == null) {
+      bucket = 3;
+      secondary = 0;
+    } else if (height <= targetHeight) {
+      bucket = 1;
+      secondary = -height; // nearest lower descending
+    } else {
+      bucket = 2;
+      secondary = height; // smallest higher ascending
+    }
+    return (
+      index: e.key,
+      stream: s,
+      bucket: bucket,
+      secondary: secondary,
+    );
+  }).toList();
+
+  indexed.sort((a, b) {
+    if (a.bucket != b.bucket) return a.bucket.compareTo(b.bucket);
+    if (a.secondary != b.secondary) return a.secondary.compareTo(b.secondary);
+    return a.index.compareTo(b.index);
+  });
+
+  return indexed.map((e) => e.stream).toList();
+}
+
 /// Filters [streams] to only those satisfying [mode] relative to [preference].
 ///
 /// - [QualityFilterMode.atOrAbove]: keeps streams at or above the preferred tier.

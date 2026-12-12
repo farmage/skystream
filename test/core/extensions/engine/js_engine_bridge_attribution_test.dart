@@ -577,6 +577,68 @@ void main() {
       // reused across launches.
       expect(iife, providerFor('com_a__sub1').buildIife('// plugin'));
     });
+
+    test('asyncPreferences capability emits awaitable getPreference while legacy stays sync', () {
+      final legacyProvider = JsBasedProvider(
+        engine,
+        '/tmp/does-not-need-to-exist.js',
+        packageName: 'com.legacy',
+        namespace: 'com_legacy',
+        manifest: const {'packageName': 'com.legacy'},
+      );
+      final asyncProvider = JsBasedProvider(
+        engine,
+        '/tmp/does-not-need-to-exist.js',
+        packageName: 'com.async',
+        namespace: 'com_async',
+        manifest: const {
+          'packageName': 'com.async',
+          'apiCapabilities': ['asyncPreferences'],
+        },
+      );
+
+      expect(
+        legacyProvider.buildIife('// plugin'),
+        contains("__ssSend('get_preference'"),
+      );
+      expect(
+        asyncProvider.buildIife('// plugin'),
+        contains("__ssAsync('get_preference'"),
+      );
+    });
+
+    test('bytecode path changes when customBaseUrl or apiCapabilities change', () {
+      final a = JsBasedProvider(
+        engine,
+        '/tmp/plugin/plugin.js',
+        packageName: 'com.a',
+        namespace: 'com_a',
+        manifest: const {'baseUrl': 'https://a.example'},
+        customBaseUrl: 'https://mirror1.example',
+      );
+      final b = JsBasedProvider(
+        engine,
+        '/tmp/plugin/plugin.js',
+        packageName: 'com.a',
+        namespace: 'com_a',
+        manifest: const {'baseUrl': 'https://a.example'},
+        customBaseUrl: 'https://mirror2.example',
+      );
+      final c = JsBasedProvider(
+        engine,
+        '/tmp/plugin/plugin.js',
+        packageName: 'com.a',
+        namespace: 'com_a',
+        manifest: const {
+          'baseUrl': 'https://a.example',
+          'apiCapabilities': ['asyncPreferences'],
+        },
+        customBaseUrl: 'https://mirror2.example',
+      );
+
+      expect(a.bytecodePath, isNot(equals(b.bytecodePath)));
+      expect(b.bytecodePath, isNot(equals(c.bytecodePath)));
+    });
   });
 
   // Handing a plugin its token is two evals into one shared QuickJS runtime

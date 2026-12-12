@@ -1,3 +1,5 @@
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'storage_service.dart';
 
@@ -105,6 +107,84 @@ class SettingsRepository {
 
   String? getCustomBaseUrl(String packageName) =>
       _storageService.getCustomBaseUrl(packageName);
+
+  static String _scopedKey(String prefix, List<String> parts) {
+    final encoded = parts.map(Uri.encodeComponent).join(':');
+    final raw = '$prefix:$encoded';
+    if (raw.length <= 240) return raw;
+    return '$prefix:h:${md5.convert(utf8.encode(raw))}';
+  }
+
+  String? getTitleVariant(String packageName, String titleId) {
+    if (packageName.isEmpty || titleId.isEmpty) return null;
+    final val = _storageService.getString(
+      _scopedKey('title_variant', [packageName, titleId]),
+    );
+    return (val == null || val.isEmpty) ? null : val;
+  }
+
+  Future<void> setTitleVariant(
+    String packageName,
+    String titleId,
+    String? variantId,
+  ) async {
+    if (packageName.isEmpty || titleId.isEmpty) return;
+    final clean = (variantId == null || variantId.isEmpty) ? null : variantId;
+    await _storageService.setString(
+      _scopedKey('title_variant', [packageName, titleId]),
+      clean,
+    );
+  }
+
+  String? getVariantQuality(
+    String packageName,
+    String titleId,
+    String variantId,
+  ) {
+    if (packageName.isEmpty || titleId.isEmpty || variantId.isEmpty) {
+      return null;
+    }
+    final val = _storageService.getString(
+      _scopedKey('variant_quality', [packageName, titleId, variantId]),
+    );
+    return (val == null || val.isEmpty) ? null : val;
+  }
+
+  Future<void> setVariantQuality(
+    String packageName,
+    String titleId,
+    String variantId,
+    String? qualityKey,
+  ) async {
+    if (packageName.isEmpty || titleId.isEmpty || variantId.isEmpty) return;
+    final clean =
+        (qualityKey == null || qualityKey.isEmpty) ? null : qualityKey;
+    await _storageService.setString(
+      _scopedKey('variant_quality', [packageName, titleId, variantId]),
+      clean,
+    );
+  }
+
+  String? getGlobalPreferredQualityKey(String packageName) {
+    if (packageName.isEmpty) return null;
+    final val = _storageService.getString(
+      _scopedKey('provider_quality', [packageName]),
+    );
+    return (val == null || val.isEmpty) ? null : val;
+  }
+
+  Future<void> setGlobalPreferredQualityKey(
+    String packageName,
+    String? qualityKey,
+  ) async {
+    if (packageName.isEmpty) return;
+    final clean =
+        (qualityKey == null || qualityKey.isEmpty) ? null : qualityKey;
+    await _storageService.setString(
+      _scopedKey('provider_quality', [packageName]),
+      clean,
+    );
+  }
 
   Future<void> setLanguage(String lang) async {
     await _storageService.setLanguage(lang);

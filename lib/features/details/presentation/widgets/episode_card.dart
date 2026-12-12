@@ -52,12 +52,14 @@ String? episodeMetaLine(
 class EpisodeCard extends HookConsumerWidget {
   final Episode episode;
   final MultimediaItem parentItem;
+  final String? itemUrl;
   final double? width;
 
   const EpisodeCard({
     super.key,
     required this.episode,
     required this.parentItem,
+    this.itemUrl,
     this.width,
   });
 
@@ -127,9 +129,10 @@ class EpisodeCard extends HookConsumerWidget {
       }
     }
 
+    final controllerUrl = itemUrl ?? parentItem.url;
     final activeDownloads = ref.watch(activeDownloadsProvider);
     final isDownloading = activeDownloads.contains(episode.url);
-    final detailsState = ref.watch(detailsControllerProvider(parentItem.url));
+    final detailsState = ref.watch(detailsControllerProvider(controllerUrl));
     final details = detailsState.item;
     final selectionKey = episodeSelectionKey(episode);
     final isSelectionMode = detailsState.selectedEpisodeKeys.isNotEmpty;
@@ -152,7 +155,7 @@ class EpisodeCard extends HookConsumerWidget {
         });
       }
       return null;
-    }, [episode.url, isDownloading]);
+    }, [episode.url, parentItem.selectedVariantId, isDownloading]);
 
     final isFocused = useState(false);
     final downloadFocusNode = useFocusNode(debugLabel: 'ep_download');
@@ -201,13 +204,13 @@ class EpisodeCard extends HookConsumerWidget {
       HapticFeedback.selectionClick();
 
       ref
-          .read(detailsControllerProvider(parentItem.url).notifier)
+          .read(detailsControllerProvider(controllerUrl).notifier)
           .toggleEpisodeSelection(episode);
     }
 
     void handleEpisodeTap() {
       final selectionActive = ref
-          .read(detailsControllerProvider(parentItem.url))
+          .read(detailsControllerProvider(controllerUrl))
           .selectedEpisodeKeys
           .isNotEmpty;
 
@@ -217,7 +220,7 @@ class EpisodeCard extends HookConsumerWidget {
       }
 
       ref
-          .read(detailsControllerProvider(parentItem.url).notifier)
+          .read(detailsControllerProvider(controllerUrl).notifier)
           .handlePlayPress(context, parentItem, specificEpisode: episode);
     }
 

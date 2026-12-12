@@ -328,6 +328,23 @@ class PluginStorageService {
     }
   }
 
+  /// Deletes all compiled `.qbc` bytecode files inside [packageName]'s
+  /// installed plugin directory so a reload or config change recompiles fresh.
+  Future<void> deletePluginBytecode(String packageName) async {
+    final rootDir = await _pluginsDir;
+    final path = resolvePluginPathWithin(rootDir.path, packageName);
+    if (path == null) return;
+    final pluginDir = Directory(path);
+    if (!await pluginDir.exists()) return;
+    await for (final entity in pluginDir.list(followLinks: false)) {
+      if (entity is File && entity.path.endsWith('.qbc')) {
+        try {
+          await entity.delete();
+        } catch (_) {}
+      }
+    }
+  }
+
   /// Deletes an entire repository folder.
   ///
   /// `repoId` also originates from remote repository JSON, so it gets the same

@@ -196,4 +196,74 @@ void main() {
       expect(stream.copyWith(source: 'B').quality, 0);
     });
   });
+
+  group('audio variants and on-demand contract', () {
+    test('AudioVariant, variant fields, and SourceSelectionMode survive JSON and copyWith', () {
+      final item = MultimediaItem(
+        title: 'Breaking Bad',
+        url: 'https://example.test/series/1',
+        posterUrl: 'https://example.test/p.jpg',
+        contentType: MultimediaContentType.series,
+        variantTitleId: '12345',
+        selectedVariantId: '56',
+        preferredVariantId: '110',
+        sourceSelectionMode: SourceSelectionMode.onDemand,
+        audioVariants: const [
+          AudioVariant(
+            id: '56',
+            label: 'LostFilm',
+            selectionUrl: 'https://example.test/series/1#t=56',
+          ),
+          AudioVariant(
+            id: '110',
+            label: 'HDrezka Studio',
+            selectionUrl: 'https://example.test/series/1#t=110',
+          ),
+        ],
+      );
+
+      final roundTripped = _roundTrip(item);
+      expect(roundTripped.variantTitleId, '12345');
+      expect(roundTripped.selectedVariantId, '56');
+      expect(roundTripped.preferredVariantId, '110');
+      expect(roundTripped.sourceSelectionMode, SourceSelectionMode.onDemand);
+      expect(roundTripped.audioVariants, hasLength(2));
+      expect(roundTripped.audioVariants.first.label, 'LostFilm');
+
+      final copied = roundTripped.copyWith(title: 'BB');
+      expect(copied.variantTitleId, '12345');
+      expect(copied.selectedVariantId, '56');
+      expect(copied.preferredVariantId, '110');
+      expect(copied.sourceSelectionMode, SourceSelectionMode.onDemand);
+      expect(copied.audioVariants, hasLength(2));
+    });
+
+    test('legacy JSON defaults to empty audioVariants and legacy mode', () {
+      final legacy = MultimediaItem.fromJson({
+        'title': 'Legacy',
+        'url': 'https://example.test/1',
+        'posterUrl': '',
+      });
+      expect(legacy.audioVariants, isEmpty);
+      expect(legacy.variantTitleId, isNull);
+      expect(legacy.selectedVariantId, isNull);
+      expect(legacy.preferredVariantId, isNull);
+      expect(legacy.sourceSelectionMode, SourceSelectionMode.legacy);
+      expect(parseSourceSelectionMode('on_demand'), SourceSelectionMode.onDemand);
+      expect(parseSourceSelectionMode('onDemand'), SourceSelectionMode.onDemand);
+    });
+
+    test('StreamResult.qualityKey survives JSON and copyWith', () {
+      const stream = StreamResult(
+        url: 'https://cdn.test/1080u.mp4',
+        source: '1080p Ultra',
+        quality: 1080,
+        qualityKey: '1080p-ultra',
+      );
+      final back = StreamResult.fromJson(stream.toJson());
+      expect(back.qualityKey, '1080p-ultra');
+      expect(back.quality, 1080);
+      expect(stream.copyWith(source: 'Updated').qualityKey, '1080p-ultra');
+    });
+  });
 }

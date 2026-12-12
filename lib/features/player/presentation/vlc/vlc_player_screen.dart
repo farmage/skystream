@@ -26,6 +26,7 @@ import '../../../../core/network/link_probe_service.dart' show hlsVariantsOf;
 import '../../../../core/providers/device_info_provider.dart';
 import '../../../../core/providers/device_memory.dart';
 import '../../../settings/presentation/player_settings_provider.dart';
+import '../../../../core/extensions/extension_manager.dart';
 import '../../../../core/extensions/providers.dart';
 import '../../../../core/models/tmdb_details.dart';
 import '../../../../core/models/torrent_status.dart';
@@ -33,6 +34,7 @@ import '../../../../core/services/download_service.dart';
 import '../../../../core/services/local_proxy_service.dart';
 import '../../../../core/storage/episode_watch_repository.dart';
 import '../../../../core/storage/history_repository.dart';
+import '../../../../core/storage/settings_repository.dart';
 import '../../../../core/utils/app_utils.dart';
 import '../../../../core/utils/file_size_formatter.dart';
 import '../../../../core/utils/stream_quality_sorter.dart'
@@ -93,6 +95,9 @@ class VlcPlayerScreen extends ConsumerStatefulWidget {
     required this.videoUrl,
     this.episode,
     this.preloadedStreams,
+    this.sourceSelectionMode = SourceSelectionMode.legacy,
+    this.variantTitleId,
+    this.variantId,
     super.key,
   });
 
@@ -106,6 +111,10 @@ class VlcPlayerScreen extends ConsumerStatefulWidget {
   /// Sources already aggregated by a source sheet. When present, no plugin
   /// call is made.
   final List<StreamResult>? preloadedStreams;
+
+  final SourceSelectionMode sourceSelectionMode;
+  final String? variantTitleId;
+  final String? variantId;
 
   @override
   ConsumerState<VlcPlayerScreen> createState() => _VlcPlayerScreenState();
@@ -414,7 +423,25 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
   /// failure with its sign.
   late final RecoveryPolicy _policy = RecoveryPolicy(
     resuming: () => _reopenTarget() > Duration.zero,
+    allowWitnessProbes: _effectiveSelectionMode != SourceSelectionMode.onDemand,
   );
+
+  SourceSelectionMode get _effectiveSelectionMode =>
+      widget.sourceSelectionMode != SourceSelectionMode.legacy
+      ? widget.sourceSelectionMode
+      : widget.item.sourceSelectionMode;
+
+  String? get _effectiveVariantTitleId =>
+      widget.variantTitleId ?? widget.item.variantTitleId;
+
+  String? get _effectiveVariantId =>
+      widget.variantId ?? widget.item.selectedVariantId;
+
+  String? get _effectivePackageName =>
+      widget.item.provider ?? _read(activeProviderProvider)?.packageName;
+
+  String? _pendingManualQualityKey;
+  int? _pendingManualGeneration;
 
   /// The one timer recovery asks for, at its next due time.
   Timer? _recoveryTimer;
@@ -1285,6 +1312,26 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
                     : null)
           : null;
       _linksAskedAt = DateTime.now();
+      String? preferredQualityKey;
+      if (_effectiveSelectionMode == SourceSelectionMode.onDemand) {
+        final pkg = _effectivePackageName;
+        if (pkg != null && pkg.isNotEmpty) {
+          final settingsRepo = _read(settingsRepositoryProvider);
+          final titleId = _effectiveVariantTitleId;
+          final variantId = _effectiveVariantId;
+          if (titleId != null &&
+              titleId.isNotEmpty &&
+              variantId != null &&
+              variantId.isNotEmpty) {
+            preferredQualityKey = settingsRepo.getVariantQuality(
+              pkg,
+              titleId,
+              variantId,
+            );
+          }
+          preferredQualityKey ??= settingsRepo.getGlobalPreferredQualityKey(pkg);
+        }
+      }
       // Plugin resolution is a network round trip and can be the longest part
       // of startup. The view narrates it from what [_onCandidates] and
       // [_onProbe] record, and a row picked during the probe race ends it.
@@ -1293,6 +1340,8 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
         item: widget.item,
         videoUrl: _videoUrl,
         preloadedStreams: _preloaded,
+        sourceSelectionMode: _effectiveSelectionMode,
+        preferredQualityKey: preferredQualityKey,
         isCancelled: () => _disposed,
         onCandidates: (streams) => _onCandidates(generation, streams),
         onProbe: (index, outcome) => _onProbe(generation, index, outcome),
@@ -1369,8 +1418,9 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
       // source that cannot seek when there is a place to pick up from: it
       // would play from the top. Only the lookup knows that, and it answers
       // after the race.
+      final pickedBeforeOpen = _pickedBeforeOpen;
       final first =
-          _pickedBeforeOpen ??
+          pickedBeforeOpen ??
           (_resumePosition > Duration.zero
               ? resumeSourceIndex(
                   preferred: resolved.index,
@@ -1380,7 +1430,11 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
               : resolved.index);
       _pickedBeforeOpen = null;
       _awaitingFirstOpen = false;
-      await _openAttempt(first, startAt: _resumePosition);
+      await _openAttempt(
+        first,
+        startAt: _resumePosition,
+        reason: pickedBeforeOpen != null ? 'pick' : 'first',
+      );
     } catch (e) {
       // An extension's own full-screen screen (a game) took the Play and left
       // nothing to play: back to the title, with nothing said.
@@ -1477,6 +1531,13 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     }
 
     final generation = ++_generation;
+    if (reason == 'pick' &&
+        _effectiveSelectionMode == SourceSelectionMode.onDemand) {
+      _pendingManualGeneration = generation;
+    } else {
+      _pendingManualQualityKey = null;
+      _pendingManualGeneration = null;
+    }
     _sawError = false;
     _sawEnded = false;
     // Armed per attempt, because an attempt is what "a video" means to libVLC:
@@ -1612,7 +1673,10 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     // The race only checked the top few. A source opened from past them -
     // picked by the viewer, or reached by failover - is checked now, while it
     // opens rather than in front of it, so its row says what it would have.
-    if (!_probes.containsKey(index) && !isUncheckableSource(stream)) {
+    // In onDemand mode, untouched rows stay passive (no opening probe).
+    if (_effectiveSelectionMode != SourceSelectionMode.onDemand &&
+        !_probes.containsKey(index) &&
+        !isUncheckableSource(stream)) {
       _checkWhileOpening(index, stream);
     }
 
@@ -3815,6 +3879,9 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
       // on screen - the panel keeps the last one up through a re-resolve - is
       // the previous resolve's, and its row numbers mean nothing in the next.
       if (index < 0 || index >= _candidates.length) return;
+      if (_effectiveSelectionMode == SourceSelectionMode.onDemand) {
+        _pendingManualQualityKey = _candidates[index].qualityKey;
+      }
       setState(() => _pickedBeforeOpen = index);
       final pick = _pick;
       if (pick != null && !pick.isCompleted) pick.complete(index);
@@ -3825,6 +3892,13 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     // deliberate 'try that one again'.
     if (index == _attemptIndex && _stage != _Stage.failed) return;
     if (_resolved == null) return;
+    if (_effectiveSelectionMode == SourceSelectionMode.onDemand &&
+        index >= 0 &&
+        index < _resolved!.streams.length) {
+      _pendingManualQualityKey = _resolved!.streams[index].qualityKey;
+    } else {
+      _pendingManualQualityKey = null;
+    }
     // Carry the position across, exactly as failover does, including before
     // the first sample lands.
     final at = _reopenTarget();
@@ -4087,6 +4161,8 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     _sample = null;
     _lastStreamUrl = null;
     _resolved = null;
+    _pendingManualQualityKey = null;
+    _pendingManualGeneration = null;
     // Now rather than in _start(): the download lookup below can take a
     // moment, and the startup view is up through it listing whatever
     // sources it is given - which must not be the finished episode's.
@@ -4149,8 +4225,11 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     // does when it launches the first one.
     var nextUrl = next.url;
     try {
-      final local = await _read(downloadServiceProvider)
-          .getDownloadedFile(widget.item, episode: next);
+      final local = await _read(downloadServiceProvider).getDownloadedFile(
+        widget.item,
+        episode: next,
+        variantId: _effectiveVariantId,
+      );
       if (local != null) nextUrl = local.path;
     } catch (_) {
       // The lookup is a convenience; fall back to streaming.
@@ -4422,6 +4501,17 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
         surfaceWaitMs: _controller.value.videoSurfaceWait?.inMilliseconds,
       );
       _firstFrame = null;
+      if (_effectiveSelectionMode == SourceSelectionMode.onDemand &&
+          _pendingManualQualityKey != null &&
+          _pendingManualGeneration == _generation) {
+        final keyToPersist = _pendingManualQualityKey!;
+        _pendingManualQualityKey = null;
+        _pendingManualGeneration = null;
+        _persistOnDemandQualityKey(keyToPersist);
+      } else if (_pendingManualGeneration == _generation) {
+        _pendingManualQualityKey = null;
+        _pendingManualGeneration = null;
+      }
       // Recorded for the source lists: this row has proved it can be reached.
       _playedRows.add(_attemptIndex);
       _publishPanelData();
@@ -4891,8 +4981,26 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
     return true;
   }
 
+  void _persistOnDemandQualityKey(String qualityKey) {
+    if (qualityKey.isEmpty) return;
+    final pkg = _effectivePackageName;
+    if (pkg == null || pkg.isEmpty) return;
+    final repo = _read(settingsRepositoryProvider);
+    final titleId = _effectiveVariantTitleId;
+    final variantId = _effectiveVariantId;
+    if (titleId != null &&
+        titleId.isNotEmpty &&
+        variantId != null &&
+        variantId.isNotEmpty) {
+      unawaited(repo.setVariantQuality(pkg, titleId, variantId, qualityKey));
+    }
+    unawaited(repo.setGlobalPreferredQualityKey(pkg, qualityKey));
+  }
+
   void _fail(String message) {
     if (_disposed) return;
+    _pendingManualQualityKey = null;
+    _pendingManualGeneration = null;
     _qoe.error(message);
     // Nothing is opening any more, so nothing has a first frame to be late for.
     _firstFrame = null;

@@ -492,5 +492,9 @@ class _NoDownloads extends DownloadService {
   _NoDownloads(super.ref);
 
   @override
-  Future<File?> getDownloadedFile(MultimediaItem item, {Episode? episode}) async => null;
+  Future<File?> getDownloadedFile(
+    MultimediaItem item, {
+    Episode? episode,
+    String? variantId,
+  }) async => null;
 }

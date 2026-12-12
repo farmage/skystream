@@ -218,6 +218,9 @@ class PlayerRouteExtra {
     required this.videoUrl,
     this.episode,
     this.preloadedStreams,
+    this.sourceSelectionMode = SourceSelectionMode.legacy,
+    this.variantTitleId,
+    this.variantId,
   });
   final MultimediaItem item;
   final String videoUrl;
@@ -226,6 +229,9 @@ class PlayerRouteExtra {
   /// Cross-plugin stream links aggregated before opening the player. When
   /// present, the player does not call loadStreams again for this item/episode.
   final List<StreamResult>? preloadedStreams;
+  final SourceSelectionMode sourceSelectionMode;
+  final String? variantTitleId;
+  final String? variantId;
 }
 
 class ViewAllRouteExtra {
@@ -277,6 +283,10 @@ class _RouteExtraEncoder extends Converter<Object?, Object?> {
         if (input.preloadedStreams != null)
           'preloadedStreams':
               input.preloadedStreams!.map((s) => s.toJson()).toList(),
+        'sourceSelectionMode': input.sourceSelectionMode.name,
+        if (input.variantTitleId != null)
+          'variantTitleId': input.variantTitleId,
+        if (input.variantId != null) 'variantId': input.variantId,
       };
     }
     if (input is ViewAllRouteExtra) {
@@ -329,6 +339,11 @@ class _RouteExtraDecoder extends Converter<Object?, Object?> {
                     )
                     .toList()
               : null,
+          sourceSelectionMode: parseSourceSelectionMode(
+            map['sourceSelectionMode'],
+          ),
+          variantTitleId: map['variantTitleId']?.toString(),
+          variantId: map['variantId']?.toString(),
         );
       case 'ViewAllRouteExtra':
         return ViewAllRouteExtra(
@@ -449,6 +464,9 @@ class PlayerRoute extends GoRouteData with $PlayerRoute {
       videoUrl: $extra.videoUrl,
       episode: $extra.episode,
       preloadedStreams: $extra.preloadedStreams,
+      sourceSelectionMode: $extra.sourceSelectionMode,
+      variantTitleId: $extra.variantTitleId,
+      variantId: $extra.variantId,
     );
   }
 }

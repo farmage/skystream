@@ -11,6 +11,57 @@ enum ShowStatus { completed, ongoing, upcoming, unknown }
 
 enum DubStatus { none, dubbed, subbed }
 
+enum SourceSelectionMode { legacy, onDemand }
+
+SourceSelectionMode parseSourceSelectionMode(dynamic raw) {
+  if (raw == null) return SourceSelectionMode.legacy;
+  if (raw is SourceSelectionMode) return raw;
+  final str = raw.toString().trim().toLowerCase();
+  if (str == 'ondemand' || str == 'on_demand') {
+    return SourceSelectionMode.onDemand;
+  }
+  return SourceSelectionMode.legacy;
+}
+
+class AudioVariant {
+  final String id;
+  final String label;
+  final String selectionUrl;
+
+  const AudioVariant({
+    required this.id,
+    required this.label,
+    required this.selectionUrl,
+  });
+
+  factory AudioVariant.fromJson(Map<String, dynamic> json) {
+    return AudioVariant(
+      id: (json['id'] as String?) ?? json['id']?.toString() ?? '',
+      label: (json['label'] as String?) ?? (json['name'] as String?) ?? '',
+      selectionUrl:
+          (json['selectionUrl'] as String?) ?? (json['url'] as String?) ?? '',
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'label': label,
+    'selectionUrl': selectionUrl,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AudioVariant &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          label == other.label &&
+          selectionUrl == other.selectionUrl;
+
+  @override
+  int get hashCode => id.hashCode ^ label.hashCode ^ selectionUrl.hashCode;
+}
+
 class Actor {
   final String name;
   final String? image;
@@ -178,6 +229,13 @@ class MultimediaItem {
   /// `tv`...). Bridges such as CNCVerse answer only on the type they published.
   final String? addonType;
 
+  /// Opt-in translator / audio variant contract for multi-voice plugins.
+  final String? variantTitleId;
+  final List<AudioVariant> audioVariants;
+  final String? selectedVariantId;
+  final String? preferredVariantId;
+  final SourceSelectionMode sourceSelectionMode;
+
   MultimediaItem({
     required this.title,
     required this.url,
@@ -211,7 +269,13 @@ class MultimediaItem {
     this.addonUrl,
     this.streamAddonUrl,
     this.addonType,
-  }) : episodes = episodes != null
+    this.variantTitleId,
+    List<AudioVariant> audioVariants = const [],
+    this.selectedVariantId,
+    this.preferredVariantId,
+    this.sourceSelectionMode = SourceSelectionMode.legacy,
+  }) : audioVariants = List.unmodifiable(audioVariants),
+       episodes = episodes != null
            ? (List<Episode>.from(episodes)..sort((a, b) {
                if (a.season != b.season) return a.season.compareTo(b.season);
                return a.episode.compareTo(b.episode);
@@ -334,6 +398,20 @@ class MultimediaItem {
       addonUrl: json['addonUrl'] as String?,
       streamAddonUrl: json['streamAddonUrl'] as String?,
       addonType: json['addonType'] as String?,
+      variantTitleId: json['variantTitleId']?.toString(),
+      audioVariants: json['audioVariants'] is List
+          ? (json['audioVariants'] as List)
+                .whereType<Map<dynamic, dynamic>>()
+                .map<AudioVariant>(
+                  (v) => AudioVariant.fromJson(Map<String, dynamic>.from(v)),
+                )
+                .toList()
+          : const [],
+      selectedVariantId: json['selectedVariantId']?.toString(),
+      preferredVariantId: json['preferredVariantId']?.toString(),
+      sourceSelectionMode: parseSourceSelectionMode(
+        json['sourceSelectionMode'],
+      ),
     );
   }
 
@@ -496,6 +574,11 @@ class MultimediaItem {
     String? addonUrl,
     String? streamAddonUrl,
     String? addonType,
+    String? variantTitleId,
+    List<AudioVariant>? audioVariants,
+    String? selectedVariantId,
+    String? preferredVariantId,
+    SourceSelectionMode? sourceSelectionMode,
   }) {
     return MultimediaItem(
       title: title ?? this.title,
@@ -530,6 +613,11 @@ class MultimediaItem {
       addonUrl: addonUrl ?? this.addonUrl,
       streamAddonUrl: streamAddonUrl ?? this.streamAddonUrl,
       addonType: addonType ?? this.addonType,
+      variantTitleId: variantTitleId ?? this.variantTitleId,
+      audioVariants: audioVariants ?? this.audioVariants,
+      selectedVariantId: selectedVariantId ?? this.selectedVariantId,
+      preferredVariantId: preferredVariantId ?? this.preferredVariantId,
+      sourceSelectionMode: sourceSelectionMode ?? this.sourceSelectionMode,
     );
   }
 
@@ -567,6 +655,11 @@ class MultimediaItem {
       'addonUrl': addonUrl,
       'streamAddonUrl': streamAddonUrl,
       'addonType': addonType,
+      'variantTitleId': variantTitleId,
+      'audioVariants': audioVariants.map((v) => v.toJson()).toList(),
+      'selectedVariantId': selectedVariantId,
+      'preferredVariantId': preferredVariantId,
+      'sourceSelectionMode': sourceSelectionMode.name,
     };
   }
 
@@ -757,6 +850,10 @@ class StreamResult {
   /// Quality tab. Null when the plugin gave none; see [parseStreamQuality].
   final int? quality;
 
+  /// Canonical quality identifier for on-demand resolution memory
+  /// (e.g. `'1080p-ultra'`, `'1080p'`, `'2160p'`).
+  final String? qualityKey;
+
   /// Display name of the plugin/provider that produced this stream. It is shown
   /// in the player source list and used by cross-provider source switching.
   final String providerName;
@@ -771,6 +868,7 @@ class StreamResult {
     required this.source,
     this.providerName = 'Unknown',
     this.quality,
+    this.qualityKey,
     this.headers,
     this.subtitles,
     this.drmKid,
@@ -786,6 +884,7 @@ class StreamResult {
     String? source,
     String? providerName,
     int? quality,
+    String? qualityKey,
     Map<String, String>? headers,
     List<SubtitleFile>? subtitles,
     String? drmKid,
@@ -797,6 +896,7 @@ class StreamResult {
       source: source ?? this.source,
       providerName: providerName ?? this.providerName,
       quality: quality ?? this.quality,
+      qualityKey: qualityKey ?? this.qualityKey,
       headers: headers ?? this.headers,
       subtitles: subtitles ?? this.subtitles,
       drmKid: drmKid ?? this.drmKid,
@@ -810,6 +910,7 @@ class StreamResult {
     'source': source,
     'providerName': providerName,
     'quality': quality,
+    'qualityKey': qualityKey,
     'headers': headers,
     'subtitles': subtitles?.map((x) => x.toJson()).toList(),
     'drmKid': drmKid,
@@ -823,6 +924,7 @@ class StreamResult {
       source: (json['source'] as String?) ?? 'Unknown',
       providerName: (json['providerName'] as String?) ?? 'Unknown',
       quality: parseStreamQuality(json['quality']),
+      qualityKey: json['qualityKey']?.toString(),
       headers: json['headers'] != null
           ? Map<String, String>.from(json['headers'] as Map)
           : null,

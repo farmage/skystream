@@ -12,6 +12,8 @@ import '../../../core/services/external_player_service.dart';
 import '../../../core/extensions/extension_manager.dart';
 import '../../../core/extensions/base_provider.dart';
 import '../../../core/extensions/providers.dart';
+import '../../../core/storage/settings_repository.dart';
+import '../../../core/utils/stream_quality_sorter.dart';
 import '../../settings/presentation/player_settings_provider.dart';
 
 import 'package:collection/collection.dart';
@@ -52,7 +54,11 @@ class PlaybackLauncher {
     String url, {
     required MultimediaItem baseItem,
     MultimediaItem? detailedItem,
+    String? itemUrl,
     Episode? episode,
+    SourceSelectionMode? sourceSelectionMode,
+    String? variantTitleId,
+    String? variantId,
   }) async {
     // Ignore a covered Details action before download lookup or resolution.
     if (_playerAlreadyUp(context)) return;
@@ -61,41 +67,56 @@ class PlaybackLauncher {
 
     // Smart Intercept: Check if this item/episode is downloaded
     final itemToCheck = detailedItem ?? baseItem;
+    final controllerKey = (itemUrl != null && itemUrl.isNotEmpty)
+        ? itemUrl
+        : baseItem.url;
+    final mode = sourceSelectionMode ?? itemToCheck.sourceSelectionMode;
+    final titleId = variantTitleId ?? itemToCheck.variantTitleId;
+    final vId = variantId ?? itemToCheck.selectedVariantId;
     final resolvedEpisode =
         episode ?? itemToCheck.episodes?.firstWhereOrNull((e) => e.url == url);
     final downloadService = _ref.read(downloadServiceProvider);
     final localFile = await downloadService.getDownloadedFile(
       itemToCheck,
       episode: resolvedEpisode,
+      variantId: vId,
     );
     if (!context.mounted) return;
 
     final String finalUrl = AppUtils.normalizeUrl(localFile?.path ?? url);
 
     if (settings.preferredPlayer != null) {
-      if (baseItem.url.isNotEmpty) {
+      if (controllerKey.isNotEmpty) {
         _ref
-            .read(detailsControllerProvider(baseItem.url).notifier)
+            .read(detailsControllerProvider(controllerKey).notifier)
             .setLaunching(true);
       }
       await _launchExternal(
         context,
         finalUrl,
-        detailedItem ?? baseItem,
+        itemToCheck,
         settings.preferredPlayer!,
+        detailsItemUrl: controllerKey,
+        episode: resolvedEpisode,
+        sourceSelectionMode: mode,
+        variantTitleId: titleId,
+        variantId: vId,
       ).whenComplete(() {
-        if (baseItem.url.isNotEmpty) {
+        if (controllerKey.isNotEmpty) {
           _ref
-              .read(detailsControllerProvider(baseItem.url).notifier)
+              .read(detailsControllerProvider(controllerKey).notifier)
               .setLaunching(false);
         }
       });
     } else {
       await _openInternal(
         context,
-        detailedItem ?? baseItem,
+        itemToCheck,
         finalUrl,
         episode: resolvedEpisode,
+        sourceSelectionMode: mode,
+        variantTitleId: titleId,
+        variantId: vId,
       );
     }
   }
@@ -132,6 +153,9 @@ class PlaybackLauncher {
         videoUrl,
         episode: episode,
         preloadedStreams: streams,
+        sourceSelectionMode: item.sourceSelectionMode,
+        variantTitleId: item.variantTitleId,
+        variantId: item.selectedVariantId,
       );
       return;
     }
@@ -146,6 +170,9 @@ class PlaybackLauncher {
       playerId,
       episode: episode,
       preloadedStreams: streams,
+      sourceSelectionMode: item.sourceSelectionMode,
+      variantTitleId: item.variantTitleId,
+      variantId: item.selectedVariantId,
     );
   }
 
@@ -159,6 +186,9 @@ class PlaybackLauncher {
     String videoUrl, {
     Episode? episode,
     List<StreamResult> preloadedStreams = const <StreamResult>[],
+    SourceSelectionMode sourceSelectionMode = SourceSelectionMode.legacy,
+    String? variantTitleId,
+    String? variantId,
   }) {
     // Recheck after asynchronous lookups and external-player fallbacks.
     if (_playerAlreadyUp(context)) return Future<void>.value();
@@ -168,6 +198,9 @@ class PlaybackLauncher {
         videoUrl: videoUrl,
         episode: episode,
         preloadedStreams: preloadedStreams.isEmpty ? null : preloadedStreams,
+        sourceSelectionMode: sourceSelectionMode,
+        variantTitleId: variantTitleId,
+        variantId: variantId,
       ),
     ).push<void>(context);
   }
@@ -176,12 +209,27 @@ class PlaybackLauncher {
     BuildContext context,
     String episodeDataUrl,
     MultimediaItem item,
-    String playerId,
-  ) async {
+    String playerId, {
+    String? detailsItemUrl,
+    Episode? episode,
+    SourceSelectionMode sourceSelectionMode = SourceSelectionMode.legacy,
+    String? variantTitleId,
+    String? variantId,
+  }) async {
     // If it's a local file, we can skip stream resolution
     if (AppUtils.isLocalFile(episodeDataUrl)) {
       final stream = StreamResult(url: episodeDataUrl, source: 'Local');
-      await _launchStream(context, stream, item, episodeDataUrl, playerId);
+      await _launchStream(
+        context,
+        stream,
+        item,
+        episodeDataUrl,
+        playerId,
+        episode: episode,
+        sourceSelectionMode: sourceSelectionMode,
+        variantTitleId: variantTitleId,
+        variantId: variantId,
+      );
       return;
     }
 
@@ -214,8 +262,38 @@ class PlaybackLauncher {
       provider ??= _ref.read(activeProviderProvider);
       if (provider == null) throw Exception('No active provider');
 
-      final streams = await provider.loadStreams(episodeDataUrl);
+      final rawStreams = await provider.loadStreams(episodeDataUrl);
       if (isCanceled || !context.mounted) return;
+
+      List<StreamResult> streams = rawStreams;
+      if (sourceSelectionMode == SourceSelectionMode.onDemand &&
+          rawStreams.isNotEmpty) {
+        final settingsRepo = _ref.read(settingsRepositoryProvider);
+        final pkg = item.provider ?? provider.packageName;
+        final titleId = variantTitleId ?? item.variantTitleId;
+        final vId = variantId ?? item.selectedVariantId;
+        String? preferredKey;
+        if (titleId != null &&
+            titleId.isNotEmpty &&
+            vId != null &&
+            vId.isNotEmpty) {
+          preferredKey = settingsRepo.getVariantQuality(pkg, titleId, vId);
+        }
+        preferredKey ??= settingsRepo.getGlobalPreferredQualityKey(pkg);
+        final PlayerSettings playerSettings =
+            _ref.read(playerSettingsProvider).value ??
+            await _ref.read(playerSettingsProvider.future);
+        if (isCanceled || !context.mounted) return;
+        final fallbackHeight = qualityPreferenceHeight(
+          await qualityPreferenceInForce(playerSettings),
+        );
+        if (isCanceled || !context.mounted) return;
+        streams = sortStreamsOnDemand(
+          rawStreams,
+          preferredQualityKey: preferredKey,
+          fallbackMaxHeight: fallbackHeight,
+        );
+      }
 
       if (!dialogDismissed) {
         LoadingDialog.close(dialog);
@@ -235,7 +313,17 @@ class PlaybackLauncher {
               title: playerName,
               icon: Icons.play_circle_outline_rounded,
             );
-        unawaited(_openInternal(context, item, episodeDataUrl));
+        unawaited(
+          _openInternal(
+            context,
+            item,
+            episodeDataUrl,
+            episode: episode,
+            sourceSelectionMode: sourceSelectionMode,
+            variantTitleId: variantTitleId,
+            variantId: variantId,
+          ),
+        );
         return;
       }
 
@@ -246,14 +334,33 @@ class PlaybackLauncher {
           item,
           episodeDataUrl,
           playerId,
+          episode: episode,
+          preloadedStreams: streams,
+          sourceSelectionMode: sourceSelectionMode,
+          variantTitleId: variantTitleId,
+          variantId: variantId,
         );
       } else {
-        if (item.url.isNotEmpty) {
+        final controllerKey =
+            (detailsItemUrl != null && detailsItemUrl.isNotEmpty)
+            ? detailsItemUrl
+            : item.url;
+        if (controllerKey.isNotEmpty) {
           _ref
-              .read(detailsControllerProvider(item.url).notifier)
+              .read(detailsControllerProvider(controllerKey).notifier)
               .setLaunching(false);
         }
-        _showSourcePicker(context, streams, item, episodeDataUrl, playerId);
+        _showSourcePicker(
+          context,
+          streams,
+          item,
+          episodeDataUrl,
+          playerId,
+          episode: episode,
+          sourceSelectionMode: sourceSelectionMode,
+          variantTitleId: variantTitleId,
+          variantId: variantId,
+        );
       }
     } on ExtensionScreenEnded {
       // The extension's own full-screen screen (a game) took the Play and
@@ -276,7 +383,17 @@ class PlaybackLauncher {
             title: 'Playback Fallback',
             icon: Icons.play_circle_outline_rounded,
           );
-      unawaited(_openInternal(context, item, episodeDataUrl));
+      unawaited(
+        _openInternal(
+          context,
+          item,
+          episodeDataUrl,
+          episode: episode,
+          sourceSelectionMode: sourceSelectionMode,
+          variantTitleId: variantTitleId,
+          variantId: variantId,
+        ),
+      );
     }
   }
 
@@ -288,6 +405,9 @@ class PlaybackLauncher {
     String playerId, {
     Episode? episode,
     List<StreamResult> preloadedStreams = const <StreamResult>[],
+    SourceSelectionMode sourceSelectionMode = SourceSelectionMode.legacy,
+    String? variantTitleId,
+    String? variantId,
   }) async {
     final service = ExternalPlayerService.instance;
     final player = service.getPlayerById(playerId);
@@ -356,6 +476,9 @@ class PlaybackLauncher {
           episodeDataUrl,
           episode: episode,
           preloadedStreams: preloadedStreams,
+          sourceSelectionMode: sourceSelectionMode,
+          variantTitleId: variantTitleId,
+          variantId: variantId,
         ),
       );
     }
@@ -366,8 +489,12 @@ class PlaybackLauncher {
     List<StreamResult> streams,
     MultimediaItem item,
     String episodeDataUrl,
-    String playerId,
-  ) {
+    String playerId, {
+    Episode? episode,
+    SourceSelectionMode sourceSelectionMode = SourceSelectionMode.legacy,
+    String? variantTitleId,
+    String? variantId,
+  }) {
     final playerName =
         ExternalPlayerService.instance.getPlayerById(playerId)?.displayName ??
         playerId;
@@ -413,12 +540,21 @@ class PlaybackLauncher {
                       subtitle: host.isNotEmpty ? Text(host) : null,
                       onTap: () {
                         Navigator.pop(ctx);
+                        final reordered = [
+                          stream,
+                          ...streams.where((s) => !identical(s, stream)),
+                        ];
                         _launchStream(
                           context,
                           stream,
                           item,
                           episodeDataUrl,
                           playerId,
+                          episode: episode,
+                          preloadedStreams: reordered,
+                          sourceSelectionMode: sourceSelectionMode,
+                          variantTitleId: variantTitleId,
+                          variantId: variantId,
                         );
                       },
                     );

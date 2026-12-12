@@ -53,8 +53,12 @@ void main() {
             url: 'https://example.com/stream1.m3u8',
             source: '1080p HLS',
             providerName: 'ProviderA',
+            qualityKey: '1080p-ultra',
           ),
         ],
+        sourceSelectionMode: SourceSelectionMode.onDemand,
+        variantTitleId: '999',
+        variantId: '56',
       );
 
       final encoded = codec.encode(original);
@@ -72,6 +76,10 @@ void main() {
       expect(extra.preloadedStreams?.first.url, equals('https://example.com/stream1.m3u8'));
       expect(extra.preloadedStreams?.first.source, equals('1080p HLS'));
       expect(extra.preloadedStreams?.first.providerName, equals('ProviderA'));
+      expect(extra.preloadedStreams?.first.qualityKey, equals('1080p-ultra'));
+      expect(extra.sourceSelectionMode, equals(SourceSelectionMode.onDemand));
+      expect(extra.variantTitleId, equals('999'));
+      expect(extra.variantId, equals('56'));
     });
 
     test('roundtrips PlayerRouteExtra with null episode and null preloadedStreams', () {

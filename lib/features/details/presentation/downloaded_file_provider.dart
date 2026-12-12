@@ -22,6 +22,7 @@ class DownloadedFiles extends _$DownloadedFiles {
     final file = await downloadService.getDownloadedFile(
       item,
       episode: episode,
+      variantId: item.selectedVariantId,
     );
 
     state = {...state, key: file};

@@ -8,8 +8,10 @@ import 'package:collection/collection.dart';
 import '../../../../core/domain/entity/multimedia_item.dart';
 import '../../../core/extensions/base_provider.dart';
 import '../../../core/extensions/extension_manager.dart';
+import '../../../../core/services/notification_service.dart';
 import '../../../../core/storage/library_repository.dart';
 import '../../../../core/storage/history_repository.dart';
+import '../../../../core/storage/settings_repository.dart';
 
 import 'package:skystream/core/storage/episode_watch_repository.dart';
 import 'package:skystream/core/storage/storage_service.dart';
@@ -17,6 +19,7 @@ import 'package:skystream/core/storage/storage_service.dart';
 import '../../library/presentation/library_provider.dart';
 import '../../library/presentation/history_provider.dart';
 import 'playback_launcher.dart';
+import 'widgets/audio_variant_picker_dialog.dart';
 import '../../../core/services/download_service.dart';
 import '../data/metadata_resolution_service.dart';
 import 'downloaded_file_provider.dart';
@@ -46,6 +49,9 @@ class DetailsState {
   final int selectedRangeIndex;
   final DubStatus selectedDubStatus;
   final Set<String> selectedEpisodeKeys;
+  final bool isSwitchingVariant;
+  final String? activeVariantId;
+  final bool hasConfirmedVariant;
 
   const DetailsState({
     this.details = const AsyncLoading(),
@@ -59,6 +65,9 @@ class DetailsState {
     this.selectedRangeIndex = 0,
     this.selectedDubStatus = DubStatus.none,
     this.selectedEpisodeKeys = const <String>{},
+    this.isSwitchingVariant = false,
+    this.activeVariantId,
+    this.hasConfirmedVariant = true,
   });
 
   DetailsState copyWith({
@@ -73,6 +82,9 @@ class DetailsState {
     int? selectedRangeIndex,
     DubStatus? selectedDubStatus,
     Set<String>? selectedEpisodeKeys,
+    bool? isSwitchingVariant,
+    String? activeVariantId,
+    bool? hasConfirmedVariant,
   }) {
     return DetailsState(
       details: details ?? this.details,
@@ -86,12 +98,18 @@ class DetailsState {
       selectedRangeIndex: selectedRangeIndex ?? this.selectedRangeIndex,
       selectedDubStatus: selectedDubStatus ?? this.selectedDubStatus,
       selectedEpisodeKeys: selectedEpisodeKeys ?? this.selectedEpisodeKeys,
+      isSwitchingVariant: isSwitchingVariant ?? this.isSwitchingVariant,
+      activeVariantId: activeVariantId ?? this.activeVariantId,
+      hasConfirmedVariant: hasConfirmedVariant ?? this.hasConfirmedVariant,
     );
   }
 }
 
 @riverpod
 class DetailsController extends _$DetailsController {
+  static const int episodeBatchSize = 20;
+
+  MultimediaItem? _initialVariantSnapshot;
   @override
   DetailsState build(String itemUrl) {
     ref.listen(activeDownloadsProvider, (prev, next) {
@@ -314,20 +332,90 @@ class DetailsController extends _$DetailsController {
           tmdbId: fetchedItem.tmdbId ?? item.tmdbId,
           imdbId: fetchedItem.imdbId ?? item.imdbId,
         );
+        if (withProvider.selectedVariantId != null &&
+            withProvider.selectedVariantId!.isNotEmpty) {
+          _initialVariantSnapshot = withProvider;
+        }
+
+        MultimediaItem itemToUse = withProvider;
+        String? activeVariantId = withProvider.selectedVariantId;
+        bool hasConfirmedVariant = true;
+
+        if (withProvider.audioVariants.length > 1 &&
+            withProvider.variantTitleId != null &&
+            withProvider.variantTitleId!.isNotEmpty) {
+          final savedId = ref
+              .read(settingsRepositoryProvider)
+              .getTitleVariant(
+                provider.packageName,
+                withProvider.variantTitleId!,
+              );
+          final savedVariant = savedId == null
+              ? null
+              : withProvider.audioVariants.firstWhereOrNull(
+                  (v) => v.id == savedId,
+                );
+          if (savedVariant != null) {
+            if (savedVariant.id != withProvider.selectedVariantId) {
+              try {
+                final restoredRaw = await provider.getDetails(
+                  savedVariant.selectionUrl,
+                );
+                if (!ref.mounted) return;
+                final validTitle =
+                    restoredRaw.variantTitleId == null ||
+                    restoredRaw.variantTitleId!.isEmpty ||
+                    restoredRaw.variantTitleId == withProvider.variantTitleId;
+                final validVariant =
+                    restoredRaw.selectedVariantId == null ||
+                    restoredRaw.selectedVariantId!.isEmpty ||
+                    restoredRaw.selectedVariantId == savedVariant.id;
+                if (!_isErrorDetailsItem(restoredRaw) &&
+                    validTitle &&
+                    validVariant) {
+                  itemToUse = _mergeVariantDetails(
+                    base: withProvider,
+                    fetched: restoredRaw,
+                    variantId: savedVariant.id,
+                  );
+                  activeVariantId = savedVariant.id;
+                  hasConfirmedVariant = true;
+                } else {
+                  hasConfirmedVariant = false;
+                }
+              } catch (_) {
+                if (!ref.mounted) return;
+                hasConfirmedVariant = false;
+              }
+            } else {
+              hasConfirmedVariant = true;
+            }
+          } else {
+            hasConfirmedVariant = false;
+          }
+        } else {
+          activeVariantId ??= withProvider.audioVariants.length == 1
+              ? withProvider.audioVariants.first.id
+              : null;
+          hasConfirmedVariant = true;
+        }
 
         // Immediately render the UI with raw provider details so it's not blocked
         final sortedEpisodes = _processEpisodes(
-          withProvider.episodes,
-          withProvider,
+          itemToUse.episodes,
+          itemToUse,
           isInitial: true,
         );
+        final readyItem = itemToUse.copyWith(episodes: sortedEpisodes);
         state = state.copyWith(
-          details: AsyncData(withProvider.copyWith(episodes: sortedEpisodes)),
-          item: withProvider.copyWith(episodes: sortedEpisodes),
+          details: AsyncData(readyItem),
+          item: readyItem,
+          activeVariantId: activeVariantId,
+          hasConfirmedVariant: hasConfirmedVariant,
         );
 
         // Run Metadata Resolution in background silently (fire-and-forget).
-        unawaited(_resolveMetadataInBackground(withProvider));
+        unawaited(_resolveMetadataInBackground(itemToUse));
       } else {
         throw Exception("No provider selected or found for this item");
       }
@@ -463,6 +551,7 @@ class DetailsController extends _$DetailsController {
       state = state.copyWith(
         isMovie: contextItem.contentType == MultimediaContentType.movie,
         seasonMap: {},
+        selectedRangeIndex: 0,
       );
       return episodes;
     }
@@ -471,7 +560,10 @@ class DetailsController extends _$DetailsController {
         contextItem.contentType == MultimediaContentType.movie ||
         contextItem.contentType == MultimediaContentType.livestream;
 
-    if (!isMovie && episodes.length == 1) {
+    final isVariantAware =
+        contextItem.audioVariants.isNotEmpty ||
+        contextItem.sourceSelectionMode == SourceSelectionMode.onDemand;
+    if (!isMovie && !isVariantAware && episodes.length == 1) {
       isMovie = true;
     }
 
@@ -480,6 +572,7 @@ class DetailsController extends _$DetailsController {
         isMovie: true,
         seasonMap: {1: episodes},
         selectedSeason: 1,
+        selectedRangeIndex: 0,
       );
       return episodes;
     }
@@ -541,7 +634,9 @@ class DetailsController extends _$DetailsController {
     if (isInitial && targetEpisode.season > 0) {
       selectedSeason = targetEpisode.season;
     } else {
-      selectedSeason = state.selectedSeason;
+      selectedSeason = seasonMap.containsKey(state.selectedSeason)
+          ? state.selectedSeason
+          : (sortedSeasons.isNotEmpty ? sortedSeasons.first : 1);
     }
 
     DubStatus selectedDubStatus = state.selectedDubStatus;
@@ -555,12 +650,34 @@ class DetailsController extends _$DetailsController {
       }
     }
 
+    final seasonEpisodes = seasonMap[selectedSeason] ?? const <Episode>[];
+    final hasSeasonDub = seasonEpisodes.any(
+      (e) => e.dubStatus == DubStatus.dubbed,
+    );
+    final hasSeasonSub = seasonEpisodes.any(
+      (e) => e.dubStatus == DubStatus.subbed,
+    );
+    final isMixedSeason = hasSeasonDub && hasSeasonSub;
+    final filteredSeasonEpisodes =
+        (isMixedSeason && selectedDubStatus != DubStatus.none)
+        ? seasonEpisodes
+              .where((e) => e.dubStatus == selectedDubStatus)
+              .toList()
+        : seasonEpisodes;
+    final maxRangeIndex = filteredSeasonEpisodes.isEmpty
+        ? 0
+        : (filteredSeasonEpisodes.length - 1) ~/ episodeBatchSize;
+    final clampedRangeIndex = (selectedSeason != state.selectedSeason)
+        ? 0
+        : state.selectedRangeIndex.clamp(0, maxRangeIndex);
+
     state = state.copyWith(
       isMovie: false,
       seasonMap: seasonMap,
       selectedSeason: selectedSeason,
       targetEpisode: targetEpisode,
       selectedDubStatus: selectedDubStatus,
+      selectedRangeIndex: clampedRangeIndex,
     );
     return episodes;
   }
@@ -579,6 +696,158 @@ class DetailsController extends _$DetailsController {
     }
   }
 
+  static bool _isErrorDetailsItem(MultimediaItem item) {
+    return item.title.startsWith('Error: ') &&
+        item.posterUrl.isEmpty &&
+        (item.episodes == null || item.episodes!.isEmpty);
+  }
+
+  static MultimediaItem _mergeVariantDetails({
+    required MultimediaItem base,
+    required MultimediaItem fetched,
+    required String variantId,
+  }) {
+    return base.copyWith(
+      episodes: fetched.episodes ?? const <Episode>[],
+      streams: fetched.streams ?? base.streams,
+      seasonNames: fetched.seasonNames ?? base.seasonNames,
+      audioVariants: fetched.audioVariants.isNotEmpty
+          ? fetched.audioVariants
+          : base.audioVariants,
+      selectedVariantId: fetched.selectedVariantId ?? variantId,
+      preferredVariantId: fetched.preferredVariantId ?? base.preferredVariantId,
+      variantTitleId:
+          (fetched.variantTitleId != null &&
+              fetched.variantTitleId!.isNotEmpty)
+          ? fetched.variantTitleId
+          : base.variantTitleId,
+      sourceSelectionMode:
+          fetched.sourceSelectionMode != SourceSelectionMode.legacy
+          ? fetched.sourceSelectionMode
+          : base.sourceSelectionMode,
+    );
+  }
+
+  Future<bool> selectVariant(String variantId, {bool persist = true}) async {
+    if (state.isSwitchingVariant) return false;
+    final current = state.details.asData?.value ?? state.item;
+    if (current == null) return false;
+    final variant = current.audioVariants.firstWhereOrNull(
+      (v) => v.id == variantId,
+    );
+    if (variant == null) return false;
+
+    final packageName =
+        current.provider ?? ref.read(activeProviderProvider)?.packageName;
+    final titleId = current.variantTitleId;
+    final hasTitleId = titleId != null && titleId.isNotEmpty;
+
+    if (variantId == state.activeVariantId) {
+      if (persist && packageName != null && hasTitleId) {
+        await ref
+            .read(settingsRepositoryProvider)
+            .setTitleVariant(packageName, titleId, variantId);
+      }
+      if (!ref.mounted) return false;
+      state = state.copyWith(hasConfirmedVariant: true);
+      return true;
+    }
+
+    final initial = _initialVariantSnapshot;
+    if (initial != null && initial.selectedVariantId == variantId) {
+      final restored = _mergeVariantDetails(
+        base: current,
+        fetched: initial,
+        variantId: variantId,
+      );
+      final sortedEpisodes = _processEpisodes(
+        restored.episodes,
+        restored,
+        isInitial: false,
+      );
+      final updated = restored.copyWith(episodes: sortedEpisodes);
+      state = state.copyWith(
+        details: AsyncData(updated),
+        item: updated,
+        activeVariantId: variantId,
+        hasConfirmedVariant: persist ? true : state.hasConfirmedVariant,
+        selectedEpisodeKeys: const <String>{},
+        selectedRangeIndex: 0,
+      );
+      if (persist && packageName != null && hasTitleId) {
+        await ref
+            .read(settingsRepositoryProvider)
+            .setTitleVariant(packageName, titleId, variantId);
+      }
+      return true;
+    }
+
+    SkyStreamProvider? provider;
+    final manager = ref.read(extensionManagerProvider.notifier);
+    if (current.provider != null) {
+      provider = manager.getAllProviders().firstWhereOrNull(
+        (p) => p.packageName == current.provider || p.name == current.provider,
+      );
+    }
+    provider ??= ref.read(activeProviderProvider);
+    if (provider == null) return false;
+
+    state = state.copyWith(isSwitchingVariant: true);
+    try {
+      final fetched = await provider.getDetails(variant.selectionUrl);
+      if (!ref.mounted) return false;
+      if (_isErrorDetailsItem(fetched)) {
+        state = state.copyWith(isSwitchingVariant: false);
+        return false;
+      }
+      if (hasTitleId &&
+          fetched.variantTitleId != null &&
+          fetched.variantTitleId!.isNotEmpty &&
+          fetched.variantTitleId != titleId) {
+        state = state.copyWith(isSwitchingVariant: false);
+        return false;
+      }
+      if (fetched.selectedVariantId != null &&
+          fetched.selectedVariantId != variantId) {
+        state = state.copyWith(isSwitchingVariant: false);
+        return false;
+      }
+
+      final merged = _mergeVariantDetails(
+        base: current,
+        fetched: fetched,
+        variantId: variantId,
+      );
+      final sortedEpisodes = _processEpisodes(
+        merged.episodes,
+        merged,
+        isInitial: false,
+      );
+      final updated = merged.copyWith(episodes: sortedEpisodes);
+      state = state.copyWith(
+        details: AsyncData(updated),
+        item: updated,
+        activeVariantId: variantId,
+        hasConfirmedVariant: persist ? true : state.hasConfirmedVariant,
+        isSwitchingVariant: false,
+        selectedEpisodeKeys: const <String>{},
+        selectedRangeIndex: 0,
+      );
+
+      if (persist && packageName != null && hasTitleId) {
+        await ref
+            .read(settingsRepositoryProvider)
+            .setTitleVariant(packageName, titleId, variantId);
+      }
+      return true;
+    } catch (_) {
+      if (ref.mounted) {
+        state = state.copyWith(isSwitchingVariant: false);
+      }
+      return false;
+    }
+  }
+
   Future<void> handlePlayPress(
     // Only handed on to the launcher, which needs it to push the player;
     // choosing the episode is the part that belongs here.
@@ -588,41 +857,197 @@ class DetailsController extends _$DetailsController {
     Episode? specificEpisode,
     String? overrideUrl,
   }) async {
+    if (state.isSwitchingVariant || state.isLaunching) return;
+
+    MultimediaItem activeDetails = state.details.asData?.value ?? details;
+    Episode? effectiveEpisode = specificEpisode;
+    final preGateHistoryItem = ref
+        .read(watchHistoryProvider)
+        .firstWhereOrNull(
+          (h) => h.item.url == itemUrl || h.item.url == activeDetails.url,
+        );
+    final bool switchedInGate;
+
+    if (activeDetails.audioVariants.length > 1 && !state.hasConfirmedVariant) {
+      final initialId =
+          activeDetails.preferredVariantId ??
+          state.activeVariantId ??
+          activeDetails.selectedVariantId;
+      final chosen = await showAudioVariantPickerDialog(
+        context,
+        activeDetails.audioVariants,
+        initialSelectedId: initialId,
+        title: activeDetails.title,
+      );
+      if (chosen == null || !context.mounted || !ref.mounted) {
+        return;
+      }
+      final ok = await selectVariant(chosen.id, persist: true);
+      if (!ok || !context.mounted || !ref.mounted) {
+        if (context.mounted) {
+          final isRu = Localizations.localeOf(
+            context,
+          ).languageCode.startsWith('ru');
+          ref.read(notificationServiceProvider).showError(
+            isRu
+                ? 'Не удалось загрузить выбранную озвучку'
+                : 'Failed to load selected voice',
+            title: chosen.label,
+          );
+        }
+        return;
+      }
+      activeDetails = state.details.asData?.value ?? activeDetails;
+      switchedInGate = true;
+    } else {
+      switchedInGate = false;
+    }
+
+    if (switchedInGate && effectiveEpisode != null) {
+      final rematched = activeDetails.episodes?.firstWhereOrNull(
+        (e) =>
+            e.season == effectiveEpisode!.season &&
+            e.episode == effectiveEpisode.episode,
+      );
+      if (rematched == null) {
+        if (context.mounted) {
+          final isRu = Localizations.localeOf(
+            context,
+          ).languageCode.startsWith('ru');
+          ref.read(notificationServiceProvider).showError(
+            isRu
+                ? 'Эта серия недоступна в выбранной озвучке'
+                : 'This episode is unavailable in the selected voice',
+            title: activeDetails.title,
+          );
+        }
+        return;
+      }
+      effectiveEpisode = rematched;
+    } else if (switchedInGate &&
+        effectiveEpisode == null &&
+        !state.isMovie &&
+        preGateHistoryItem != null &&
+        preGateHistoryItem.season != null &&
+        preGateHistoryItem.episode != null) {
+      final hasResumedEpisode = activeDetails.episodes?.any(
+            (e) =>
+                e.season == preGateHistoryItem.season &&
+                e.episode == preGateHistoryItem.episode,
+          ) ??
+          false;
+      if (!hasResumedEpisode) {
+        if (context.mounted) {
+          final isRu = Localizations.localeOf(
+            context,
+          ).languageCode.startsWith('ru');
+          ref.read(notificationServiceProvider).showError(
+            isRu
+                ? 'Сохранённая серия недоступна в выбранной озвучке'
+                : 'Saved episode is unavailable in the selected voice',
+            title: activeDetails.title,
+          );
+        }
+        return;
+      }
+    }
+
+    final variantId = state.activeVariantId ?? activeDetails.selectedVariantId;
+
     if (overrideUrl != null) {
       await ref
           .read(playbackLauncherProvider)
-          .play(context, overrideUrl, baseItem: details);
+          .play(
+            context,
+            overrideUrl,
+            baseItem: activeDetails,
+            itemUrl: itemUrl,
+            sourceSelectionMode: activeDetails.sourceSelectionMode,
+            variantTitleId: activeDetails.variantTitleId,
+            variantId: variantId,
+          );
       return;
     }
 
-    if (specificEpisode != null) {
+    if (effectiveEpisode != null) {
       await ref
           .read(playbackLauncherProvider)
-          .play(context, specificEpisode.url, baseItem: details);
+          .play(
+            context,
+            effectiveEpisode.url,
+            baseItem: activeDetails,
+            itemUrl: itemUrl,
+            episode: effectiveEpisode,
+            sourceSelectionMode: activeDetails.sourceSelectionMode,
+            variantTitleId: activeDetails.variantTitleId,
+            variantId: variantId,
+          );
       return;
     }
 
     if (state.isMovie) {
+      final firstMovieEp = activeDetails.episodes?.firstOrNull;
+      if (firstMovieEp == null) {
+        if (context.mounted) {
+          final isRu = Localizations.localeOf(
+            context,
+          ).languageCode.startsWith('ru');
+          ref.read(notificationServiceProvider).showError(
+            isRu
+                ? 'Нет доступных источников для выбранной озвучки'
+                : 'No playable sources for the selected voice',
+            title: activeDetails.title,
+          );
+        }
+        return;
+      }
       await ref
           .read(playbackLauncherProvider)
-          .play(context, details.episodes!.first.url, baseItem: details);
+          .play(
+            context,
+            firstMovieEp.url,
+            baseItem: activeDetails,
+            itemUrl: itemUrl,
+            episode: firstMovieEp,
+            sourceSelectionMode: activeDetails.sourceSelectionMode,
+            variantTitleId: activeDetails.variantTitleId,
+            variantId: variantId,
+          );
       return;
     }
 
     if (state.targetEpisode != null) {
       await ref
           .read(playbackLauncherProvider)
-          .play(context, state.targetEpisode!.url, baseItem: details);
+          .play(
+            context,
+            state.targetEpisode!.url,
+            baseItem: activeDetails,
+            itemUrl: itemUrl,
+            episode: state.targetEpisode!,
+            sourceSelectionMode: activeDetails.sourceSelectionMode,
+            variantTitleId: activeDetails.variantTitleId,
+            variantId: variantId,
+          );
       return;
     }
 
     final firstSeason = state.seasonMap.keys.toList()..sort();
     if (firstSeason.isNotEmpty) {
-      final ep = state.seasonMap[firstSeason.first]?.first;
+      final ep = state.seasonMap[firstSeason.first]?.firstOrNull;
       if (ep != null) {
         await ref
             .read(playbackLauncherProvider)
-            .play(context, ep.url, baseItem: details);
+            .play(
+              context,
+              ep.url,
+              baseItem: activeDetails,
+              itemUrl: itemUrl,
+              episode: ep,
+              sourceSelectionMode: activeDetails.sourceSelectionMode,
+              variantTitleId: activeDetails.variantTitleId,
+              variantId: variantId,
+            );
       }
     }
   }

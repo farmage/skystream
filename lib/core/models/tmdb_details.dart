@@ -307,6 +307,11 @@ class TmdbDetails extends MultimediaItem {
     String? addonUrl,
     String? streamAddonUrl,
     String? addonType,
+    String? variantTitleId,
+    List<AudioVariant>? audioVariants,
+    String? selectedVariantId,
+    String? preferredVariantId,
+    SourceSelectionMode? sourceSelectionMode,
     // Subclass specific fields:
     int? id,
     String? mediaType,

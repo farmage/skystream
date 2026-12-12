@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
 
@@ -87,7 +88,7 @@ class JsBasedProvider extends SkyStreamProvider {
   // Bump whenever [_buildIife]'s wrapper text changes: the version is part of
   // the .qbc filename, so bytecode compiled from an older wrapper is ignored
   // rather than loaded.
-  static const int _iifeWrapperVersion = 4;
+  static const int _iifeWrapperVersion = 5;
 
   final JsEngineService _jsEngine;
   final String _scriptPath;
@@ -184,6 +185,18 @@ class JsBasedProvider extends SkyStreamProvider {
   Map<String, dynamic> _manifest = {};
   String? _error;
 
+  String get _wrapperInputsHash {
+    final effectiveBaseUrl =
+        _customBaseUrl ?? (_manifest['baseUrl'] as String?) ?? '';
+    final caps = _manifest['apiCapabilities'];
+    final input = jsonEncode({
+      'baseUrl': effectiveBaseUrl,
+      'apiCapabilities': caps,
+      'providerId': _providerId,
+    });
+    return md5.convert(utf8.encode(input)).toString().substring(0, 8);
+  }
+
   // Per-sub-provider bytecode path. Only valid for file-based (non-asset) plugins.
   String? get _qbcPath {
     if (_scriptPath.startsWith('assets/')) return null;
@@ -192,7 +205,7 @@ class JsBasedProvider extends SkyStreamProvider {
       RegExp(r'[^a-zA-Z0-9_]'),
       '_',
     );
-    return '$dir${safeId}_v$_iifeWrapperVersion.qbc';
+    return '$dir${safeId}_v${_iifeWrapperVersion}_$_wrapperInputsHash.qbc';
   }
 
   /// Where this provider's compiled wrapper bytecode lives, or null for asset
@@ -234,6 +247,12 @@ class JsBasedProvider extends SkyStreamProvider {
     final providerIdLine = _providerId != null
         ? "manifest.providerId = ${jsonEncode(_providerId)};"
         : "";
+    final apiCapabilities = _manifest['apiCapabilities'];
+    final supportsAsyncPrefs = apiCapabilities is List &&
+        apiCapabilities.any((c) => c?.toString() == 'asyncPreferences');
+    final getPreferenceLine = supportsAsyncPrefs
+        ? "const getPreference = (key) => __ssAsync('get_preference', { key: key });"
+        : "const getPreference = (key) => __ssSend('get_preference', { key: key });";
     final installerKey = jsonEncode(_installerGlobal);
     const tokenField = JsEngineService.kBridgeTokenField;
     return """
@@ -254,9 +273,7 @@ class JsBasedProvider extends SkyStreamProvider {
               const manifest = $manifestJson;
               $providerIdLine
 
-              const getPreference = (key) => {
-                  return __ssSend('get_preference', { key: key });
-              };
+              $getPreferenceLine
 
               const setPreference = (key, value) => {
                   return __ssSend('set_preference', { key: key, value: value });
@@ -780,6 +797,7 @@ class JsBasedProvider extends SkyStreamProvider {
               url: finalUrl,
               source: (map['source'] as String?) ?? "Auto",
               quality: parseStreamQuality(map['quality']),
+              qualityKey: map['qualityKey']?.toString(),
               headers: map['headers'] != null
                   ? Map<String, String>.from(map['headers'] as Map)
                   : null,

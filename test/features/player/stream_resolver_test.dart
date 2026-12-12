@@ -1064,4 +1064,106 @@ void main() {
       );
     });
   });
+
+  group('onDemand source selection mode', () {
+    test('opens index 0 directly with zero probe calls and bypasses saved history', () async {
+      var probeCalled = false;
+      final plugin = FakePlugin([
+        const StreamResult(
+          url: 'https://cdn.example/720.mp4',
+          source: '720p',
+          quality: 720,
+          qualityKey: '720p',
+        ),
+        const StreamResult(
+          url: 'https://cdn.example/1080.mp4',
+          source: '1080p',
+          quality: 1080,
+          qualityKey: '1080p',
+        ),
+        const StreamResult(
+          url: 'https://cdn.example/1080u.mp4',
+          source: '1080p Ultra',
+          quality: 1080,
+          qualityKey: '1080p-ultra',
+        ),
+      ]);
+
+      // Note: historyRepositoryProvider & watchHistoryProvider intentionally NOT
+      // stubbed — onDemand must not read _savedStreamIndex at all.
+      final reader = readerOf([
+        (activeProviderProvider, plugin),
+        (
+          playerSettingsProvider,
+          const AsyncValue<PlayerSettings>.data(
+            PlayerSettings(
+              wifiQuality: QualityPreference.q720,
+              mobileQuality: QualityPreference.q720,
+              qualityFilterMode: QualityFilterMode.atOrBelow,
+            ),
+          ),
+        ),
+      ]);
+
+      final resolved = await http.runWithClient(
+        () => resolvePlayback(
+          read: reader,
+          item: itemWith(),
+          videoUrl: 'https://example.com/episode/1',
+          sourceSelectionMode: SourceSelectionMode.onDemand,
+          preferredQualityKey: '1080p-ultra',
+          onProbe: (_, _) => probeCalled = true,
+        ),
+        () => MockClient((request) async {
+          probeCalled = true;
+          return http.Response('', 200);
+        }),
+      );
+
+      expect(probeCalled, isFalse);
+      expect(resolved.index, 0);
+      expect(resolved.qualityFilteredFallback, isFalse);
+      expect(resolved.streams, hasLength(3));
+      expect(
+        resolved.streams.map((s) => s.qualityKey),
+        ['1080p-ultra', '1080p', '720p'],
+      );
+    });
+
+    test('preserves preloaded tapped row at index 0 while ranking remaining rows', () async {
+      final resolved = await resolvePlayback(
+        read: readerOf(defaults),
+        item: itemWith(),
+        videoUrl: 'https://example.com/episode/1',
+        sourceSelectionMode: SourceSelectionMode.onDemand,
+        preferredQualityKey: '1080p',
+        preloadedStreams: const [
+          StreamResult(
+            url: 'https://cdn.example/480.mp4',
+            source: '480p',
+            quality: 480,
+            qualityKey: '480p',
+          ),
+          StreamResult(
+            url: 'https://cdn.example/720.mp4',
+            source: '720p',
+            quality: 720,
+            qualityKey: '720p',
+          ),
+          StreamResult(
+            url: 'https://cdn.example/1080.mp4',
+            source: '1080p',
+            quality: 1080,
+            qualityKey: '1080p',
+          ),
+        ],
+      );
+
+      expect(resolved.index, 0);
+      expect(
+        resolved.streams.map((s) => s.qualityKey),
+        ['480p', '1080p', '720p'],
+      );
+    });
+  });
 }

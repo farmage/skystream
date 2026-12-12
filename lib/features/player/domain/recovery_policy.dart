@@ -227,11 +227,16 @@ class RecoveryPolicy {
   RecoveryPolicy({
     this.limits = const RecoveryLimits(),
     bool Function()? resuming,
+    this.allowWitnessProbes = true,
   }) : _resuming = resuming ?? _fromTheStart;
 
   static bool _fromTheStart() => false;
 
   final RecoveryLimits limits;
+
+  /// Whether recovery may probe sibling candidates (`_witness`) during a wait.
+  /// Disabled for [SourceSelectionMode.onDemand] so untouched rows stay passive.
+  final bool allowWitnessProbes;
 
   /// Whether a reopen picks playback up past its start: a failover then walks
   /// sources whose servers ignore byte ranges after the rest.
@@ -808,6 +813,7 @@ class RecoveryPolicy {
   /// Another candidate on another host and port that a check can reach and
   /// that hasn't failed: the next in the ring, or null when there is none.
   int? _witness() {
+    if (!allowWitnessProbes) return null;
     final total = _candidates.length;
     if (_current < 0 || _current >= total) return null;
     final host = _candidates[_current].authority;

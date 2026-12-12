@@ -282,6 +282,8 @@ Future<ResolvedPlayback> resolvePlayback({
   required MultimediaItem item,
   required String videoUrl,
   List<StreamResult>? preloadedStreams,
+  SourceSelectionMode sourceSelectionMode = SourceSelectionMode.legacy,
+  String? preferredQualityKey,
   int probeCandidates = 3,
   Duration probeBudget = kProbeBudget,
   bool Function()? isCancelled,
@@ -341,10 +343,45 @@ Future<ResolvedPlayback> resolvePlayback({
     throw const StreamResolutionException(StreamResolutionFailure.noStreams);
   }
 
+  final effectiveMode = sourceSelectionMode != SourceSelectionMode.legacy
+      ? sourceSelectionMode
+      : item.sourceSelectionMode;
+  final settings = await _playerSettings(read);
+
+  if (effectiveMode == SourceSelectionMode.onDemand) {
+    final fallbackHeight = settings == null
+        ? null
+        : qualityPreferenceHeight(await qualityPreferenceInForce(settings));
+    final List<StreamResult> streams;
+    if (handPicked) {
+      streams = raw.length <= 1
+          ? raw
+          : <StreamResult>[
+              raw.first,
+              ...sortStreamsOnDemand(
+                raw.sublist(1),
+                preferredQualityKey: preferredQualityKey,
+                fallbackMaxHeight: fallbackHeight,
+              ),
+            ];
+    } else {
+      streams = sortStreamsOnDemand(
+        raw,
+        preferredQualityKey: preferredQualityKey,
+        fallbackMaxHeight: fallbackHeight,
+      );
+    }
+    onCandidates?.call(streams);
+    return ResolvedPlayback(
+      streams: streams,
+      index: 0,
+      qualityFilteredFallback: false,
+    );
+  }
+
   // Ranking that list again opens a source nobody picked, and a filter can
   // drop the picked one out of it altogether.
   var didFallback = false;
-  final settings = await _playerSettings(read);
   final streams = ranked || settings == null
       ? raw
       : await _byQuality(raw, settings, (v) => didFallback = v);

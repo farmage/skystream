@@ -16,8 +16,10 @@ import '../details_controller.dart';
 
 import 'package:skystream/core/extensions/extension_manager.dart';
 import 'package:skystream/core/services/download_service.dart';
+import 'package:skystream/core/services/notification_service.dart';
 
 import '../download_launcher.dart';
+import 'audio_variant_picker_dialog.dart';
 import 'download_progress_dialog.dart';
 import 'download_management_dialog.dart';
 import 'episode_card.dart';
@@ -119,6 +121,12 @@ class DetailsActionButtons extends HookConsumerWidget {
     final isLaunching = ref.watch(
       detailsControllerProvider(itemUrl).select((s) => s.isLaunching),
     );
+    final isSwitchingVariant = ref.watch(
+      detailsControllerProvider(itemUrl).select((s) => s.isSwitchingVariant),
+    );
+    final activeVariantId = ref.watch(
+      detailsControllerProvider(itemUrl).select((s) => s.activeVariantId),
+    );
     final isMovie = ref.watch(
       detailsControllerProvider(itemUrl).select((s) => s.isMovie),
     );
@@ -128,6 +136,7 @@ class DetailsActionButtons extends HookConsumerWidget {
     final isSingleSeason = seasonMap.keys.length <= 1;
 
     final playFocusNode = useFocusNode();
+    final voiceFocusNode = useFocusNode();
     final isTv = ref.watch(deviceProfileProvider).asData?.value.isTv ?? false;
     final isMobile = context.isMobile;
 
@@ -176,12 +185,13 @@ class DetailsActionButtons extends HookConsumerWidget {
       focusNode: playFocusNode,
       autofocus: true,
       onPressed:
-          (details != null &&
+          (!isSwitchingVariant &&
+              details != null &&
               details!.episodes != null &&
               details!.episodes!.isNotEmpty)
           ? () async {
               await ref
-                  .read(detailsControllerProvider(item.url).notifier)
+                  .read(detailsControllerProvider(itemUrl).notifier)
                   .handlePlayPress(context, details!);
 
               // Phase 10 Fix: TV Focus restoration on return from player
@@ -403,9 +413,81 @@ class DetailsActionButtons extends HookConsumerWidget {
           )
         : playBtn;
 
+    final variants = details?.audioVariants ?? item.audioVariants;
+    Widget? voiceBtn;
+    if (variants.length > 1) {
+      final currentId =
+          activeVariantId ??
+          details?.selectedVariantId ??
+          details?.preferredVariantId;
+      final activeVariant =
+          variants.firstWhereOrNull((v) => v.id == currentId) ?? variants.first;
+      final isRu = Localizations.localeOf(context).languageCode.startsWith('ru');
+      final voiceLabel = isRu
+          ? 'Озвучка: ${activeVariant.label}'
+          : 'Voice: ${activeVariant.label}';
+      voiceBtn = Padding(
+        padding: const EdgeInsets.only(top: LayoutConstants.spacingSm),
+        child: CustomButton(
+          isPrimary: false,
+          isOutlined: true,
+          focusNode: voiceFocusNode,
+          onPressed: isSwitchingVariant
+              ? null
+              : () async {
+                  final chosen = await showAudioVariantPickerDialog(
+                    context,
+                    variants,
+                    initialSelectedId: currentId,
+                    title: details?.title ?? item.title,
+                  );
+                  if (chosen == null || !context.mounted) return;
+                  final ok = await ref
+                      .read(detailsControllerProvider(itemUrl).notifier)
+                      .selectVariant(chosen.id, persist: true);
+                  if (!ok && context.mounted) {
+                    ref.read(notificationServiceProvider).showError(
+                      isRu
+                          ? 'Не удалось загрузить выбранную озвучку'
+                          : 'Failed to load selected voice',
+                      title: chosen.label,
+                    );
+                  }
+                  if (context.mounted && isTv) {
+                    voiceFocusNode.requestFocus();
+                  }
+                },
+          child: Padding(
+            padding: btnPadding,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (isSwitchingVariant)
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                else
+                  const Icon(Icons.record_voice_over_rounded, size: 20),
+                const SizedBox(width: LayoutConstants.spacingXs),
+                Flexible(
+                  child: Text(
+                    voiceLabel,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [progressWidget, actionRow],
+      children: [progressWidget, actionRow, ?voiceBtn],
     );
   }
 }
@@ -445,8 +527,15 @@ class SliverDetailsDesktopEpisodeGrid extends ConsumerWidget {
     }
 
     // Apply Batching (FIRST)
-    const int batchSize = 20;
-    final int start = detailsState.selectedRangeIndex * batchSize;
+    const int batchSize = DetailsController.episodeBatchSize;
+    final int maxRangeIndex = episodes.isEmpty
+        ? 0
+        : (episodes.length - 1) ~/ batchSize;
+    final int effectiveRangeIndex = detailsState.selectedRangeIndex.clamp(
+      0,
+      maxRangeIndex,
+    );
+    final int start = effectiveRangeIndex * batchSize;
     final int end = (start + batchSize).clamp(0, episodes.length);
     List<Episode> displayedEpisodes = episodes.sublist(start, end);
 
@@ -519,6 +608,7 @@ class SliverDetailsDesktopEpisodeGrid extends ConsumerWidget {
                                 ? EpisodeCard(
                                     episode: rowEpisodes[i],
                                     parentItem: parentItem,
+                                    itemUrl: itemUrl,
                                   ) as Widget
                                 : const SizedBox.shrink(),
                           ),
@@ -570,8 +660,15 @@ class SliverDetailsEpisodeList extends ConsumerWidget {
     }
 
     // Apply Batching (FIRST)
-    const int batchSize = 20;
-    final int start = detailsState.selectedRangeIndex * batchSize;
+    const int batchSize = DetailsController.episodeBatchSize;
+    final int maxRangeIndex = episodes.isEmpty
+        ? 0
+        : (episodes.length - 1) ~/ batchSize;
+    final int effectiveRangeIndex = detailsState.selectedRangeIndex.clamp(
+      0,
+      maxRangeIndex,
+    );
+    final int start = effectiveRangeIndex * batchSize;
     final int end = (start + batchSize).clamp(0, episodes.length);
     List<Episode> displayedEpisodes = episodes.sublist(start, end);
 
@@ -610,7 +707,11 @@ class SliverDetailsEpisodeList extends ConsumerWidget {
           separatorBuilder: (_, _) => const SizedBox(height: 12),
           itemBuilder: (context, index) {
             final ep = displayedEpisodes[index];
-            return EpisodeCard(episode: ep, parentItem: parentItem) as Widget;
+            return EpisodeCard(
+              episode: ep,
+              parentItem: parentItem,
+              itemUrl: itemUrl,
+            ) as Widget;
           },
         ),
       ],
@@ -662,7 +763,12 @@ class _DetailsEpisodeFilterBarState
         ? allEpisodes.where((e) => e.dubStatus == selectedDub).toList()
         : allEpisodes;
 
-    final int batchCount = (filteredEpisodes.length / widget.batchSize).ceil();
+    final int batchCount = filteredEpisodes.isEmpty
+        ? 0
+        : (filteredEpisodes.length / widget.batchSize).ceil();
+    final int effectiveSelectedIndex = batchCount == 0
+        ? 0
+        : selectedIndex.clamp(0, batchCount - 1);
 
     return SizedBox(
       height: 40,
@@ -695,7 +801,7 @@ class _DetailsEpisodeFilterBarState
                   child: Center(
                     child: DropdownButton<int>(
                       focusNode: _dropdownFocusNode,
-                      value: selectedIndex,
+                      value: effectiveSelectedIndex,
                       dropdownColor: Theme.of(context)
                           .colorScheme
                           .surfaceContainerHigh,
@@ -1007,8 +1113,15 @@ class DetailsDesktopEpisodeColumn extends ConsumerWidget {
     }
 
     // Apply Batching (FIRST)
-    const int batchSize = 20;
-    final int start = detailsState.selectedRangeIndex * batchSize;
+    const int batchSize = DetailsController.episodeBatchSize;
+    final int maxRangeIndex = episodes.isEmpty
+        ? 0
+        : (episodes.length - 1) ~/ batchSize;
+    final int effectiveRangeIndex = detailsState.selectedRangeIndex.clamp(
+      0,
+      maxRangeIndex,
+    );
+    final int start = effectiveRangeIndex * batchSize;
     final int end = (start + batchSize).clamp(0, episodes.length);
     List<Episode> displayedEpisodes = episodes.sublist(start, end);
 
@@ -1082,6 +1195,7 @@ class DetailsDesktopEpisodeColumn extends ConsumerWidget {
                                   ? EpisodeCard(
                                       episode: rowEpisodes[i],
                                       parentItem: parentItem,
+                                      itemUrl: itemUrl,
                                     ) as Widget
                                   : const SizedBox.shrink(),
                             ),

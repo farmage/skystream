@@ -279,6 +279,7 @@ class GatedDownloads extends DownloadService {
   Future<File?> getDownloadedFile(
     MultimediaItem item, {
     Episode? episode,
+    String? variantId,
   }) async {
     await gate.future;
     return null;
