@@ -4,7 +4,9 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:skystream/core/cloudstream/cloudstream_provider.dart';
 import 'package:skystream/core/domain/entity/multimedia_item.dart';
+import 'package:skystream/core/services/actor_details_service.dart';
 import 'package:skystream/core/utils/image_fallbacks.dart';
+import 'package:skystream/features/details/presentation/actor_details_screen.dart';
 import 'package:skystream/shared/widgets/cards_wrapper.dart';
 import 'package:skystream/shared/widgets/shimmer_placeholder.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -381,7 +383,15 @@ class _NextAiringWidgetState extends State<NextAiringWidget> {
 
 class CastCarousel extends StatelessWidget {
   final List<Actor> cast;
-  const CastCarousel({super.key, required this.cast});
+  final String? providerId;
+  final void Function(Actor actor)? onActorTap;
+
+  const CastCarousel({
+    super.key,
+    required this.cast,
+    this.providerId,
+    this.onActorTap,
+  });
 
   /// A role as the person reads it: CloudStream's three role names
   /// translated, anything an extension wrote shown as it is.
@@ -396,14 +406,34 @@ class CastCarousel extends StatelessWidget {
     };
   }
 
+  void _handleActorTap(BuildContext context, Actor actor) {
+    if (onActorTap != null) {
+      onActorTap!(actor);
+      return;
+    }
+    ActorDetailsScreen.open(
+      context,
+      request: ActorDetailsRequest(
+        name: actor.name,
+        photoUrl: actor.image,
+        actorUrl: actor.url,
+        tmdbPersonId: actor.tmdbId,
+        providerId: providerId,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (cast.isEmpty) return const SizedBox.shrink();
     final l10n = AppLocalizations.of(context)!;
     final theme = Theme.of(context);
+    final hasAnyActorUrl = cast.any(
+      (a) => a.url != null && a.url!.isNotEmpty,
+    );
     // CloudStream draws cards only when the first actor has a photo, and the
-    // names as one line otherwise.
-    if (cast.first.image == null) {
+    // names as one line otherwise (unless actors carry clickable profile URLs).
+    if (cast.first.image == null && !hasAnyActorUrl) {
       return Padding(
         padding: const EdgeInsets.symmetric(vertical: 8.0),
         child: Text(
@@ -425,77 +455,89 @@ class CastCarousel extends StatelessWidget {
           ),
         ),
         SizedBox(
-          height: 160,
+          height: 168,
           child: ListView.separated(
+            clipBehavior: Clip.none,
             scrollDirection: Axis.horizontal,
             itemCount: cast.length,
-            separatorBuilder: (_, _) => const SizedBox(width: 16),
+            separatorBuilder: (_, _) => const SizedBox(width: 14),
             itemBuilder: (context, index) {
               final actor = cast[index];
               final role = roleLabel(l10n, actor);
               final voice = actor.voiceActor;
-              return SizedBox(
-                width: 80,
-                child: Column(
-                  children: [
-                    CircleAvatar(
-                      radius: 35,
-                      backgroundImage: actor.image != null
-                          ? CachedNetworkImageProvider(actor.image!)
-                          : null,
-                      // A photo that fails to load leaves the plain circle,
-                      // with no image error in the log (and none failing a
-                      // widget test, where no image ever loads).
-                      onBackgroundImageError: actor.image != null
-                          ? (_, _) {}
-                          : null,
-                      child: actor.image == null
-                          ? const Icon(Icons.person)
-                          : null,
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      actor.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.center,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    if (role != null)
-                      Text(
-                        role,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: theme.hintColor,
+              return CardsWrapper(
+                onTap: () => _handleActorTap(context, actor),
+                borderRadius: BorderRadius.circular(12),
+                scaleFactor: 1.05,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 6,
+                  ),
+                  child: SizedBox(
+                    width: 84,
+                    child: Column(
+                      children: [
+                        CircleAvatar(
+                          radius: 35,
+                          backgroundImage: actor.image != null
+                              ? CachedNetworkImageProvider(actor.image!)
+                              : null,
+                          // A photo that fails to load leaves the plain circle,
+                          // with no image error in the log (and none failing a
+                          // widget test, where no image ever loads).
+                          onBackgroundImageError: actor.image != null
+                              ? (_, _) {}
+                              : null,
+                          child: actor.image == null
+                              ? const Icon(Icons.person)
+                              : null,
                         ),
-                      ),
-                    if (voice != null)
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.mic_none_rounded,
-                            size: 12,
-                            color: theme.hintColor,
+                        const SizedBox(height: 8),
+                        Text(
+                          actor.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.bold,
                           ),
-                          const SizedBox(width: 2),
-                          Flexible(
-                            child: Text(
-                              voice.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: theme.hintColor,
-                              ),
+                        ),
+                        if (role != null)
+                          Text(
+                            role,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: theme.hintColor,
                             ),
                           ),
-                        ],
-                      ),
-                  ],
+                        if (voice != null)
+                          Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.mic_none_rounded,
+                                size: 12,
+                                color: theme.hintColor,
+                              ),
+                              const SizedBox(width: 2),
+                              Flexible(
+                                child: Text(
+                                  voice.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: theme.hintColor,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
               );
             },

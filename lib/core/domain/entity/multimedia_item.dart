@@ -66,6 +66,8 @@ class Actor {
   final String name;
   final String? image;
   final String? role;
+  final String? url;
+  final int? tmdbId;
   final Actor? voiceActor;
 
   /// Whether [role] is one of CloudStream's three role names (Main,
@@ -77,6 +79,8 @@ class Actor {
     required this.name,
     this.image,
     this.role,
+    this.url,
+    this.tmdbId,
     this.voiceActor,
     this.roleIsEnum = false,
   });
@@ -86,6 +90,8 @@ class Actor {
       name: (json['name'] as String?) ?? '',
       image: json['image'] as String?,
       role: (json['role'] as String?) ?? (json['roleString'] as String?),
+      url: json['url'] as String?,
+      tmdbId: (json['tmdbId'] as num?)?.toInt(),
       voiceActor: json['voiceActor'] != null
           ? Actor.fromJson(Map<String, dynamic>.from(json['voiceActor'] as Map))
           : null,
@@ -98,6 +104,8 @@ class Actor {
       'name': name,
       'image': image,
       'role': role,
+      if (url != null) 'url': url,
+      if (tmdbId != null) 'tmdbId': tmdbId,
       'voiceActor': voiceActor?.toJson(),
       'roleIsEnum': roleIsEnum,
     };

@@ -563,7 +563,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
 
         // Cast
         if (item.cast != null && item.cast!.isNotEmpty) ...[
-          CastCarousel(cast: item.cast!),
+          CastCarousel(cast: item.cast!, providerId: item.provider),
         ],
 
         // Trailers
@@ -744,7 +744,7 @@ class _DetailsScreenState extends ConsumerState<DetailsScreen> {
             children: [
               if (item.cast != null && item.cast!.isNotEmpty) ...[
                 const SizedBox(height: 16),
-                CastCarousel(cast: item.cast!),
+                CastCarousel(cast: item.cast!, providerId: item.provider),
               ],
               if (item.trailers != null && item.trailers!.isNotEmpty) ...[
                 const SizedBox(height: 32),

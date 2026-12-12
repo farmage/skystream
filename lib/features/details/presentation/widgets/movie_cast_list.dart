@@ -6,6 +6,8 @@ import '../../../../shared/widgets/cards_wrapper.dart';
 import '../../../../shared/widgets/desktop_scroll_wrapper.dart';
 import '../../../../core/utils/responsive_breakpoints.dart';
 import '../../../../core/models/tmdb_details.dart';
+import '../../../../core/services/actor_details_service.dart';
+import '../actor_details_screen.dart';
 
 class MovieCastList extends StatefulWidget {
   final List<TmdbCast> cast;
@@ -117,7 +119,14 @@ class _MovieCastListState extends State<MovieCastList> {
   Widget _buildDesktopItem(BuildContext context, int index) {
     final actor = widget.cast[index];
     return CardsWrapper(
-      onTap: () {},
+      onTap: () => ActorDetailsScreen.open(
+        context,
+        request: ActorDetailsRequest(
+          name: actor.name,
+          photoUrl: actor.profileImageUrl,
+          tmdbPersonId: actor.id,
+        ),
+      ),
       borderRadius: BorderRadius.circular(40),
       child: Column(
         children: [
@@ -163,7 +172,14 @@ class _MovieCastListState extends State<MovieCastList> {
   Widget _buildMobileItem(BuildContext context, int index) {
     final member = widget.cast[index];
     return CardsWrapper(
-      onTap: () {},
+      onTap: () => ActorDetailsScreen.open(
+        context,
+        request: ActorDetailsRequest(
+          name: member.name,
+          photoUrl: member.profileImageUrl,
+          tmdbPersonId: member.id,
+        ),
+      ),
       borderRadius: BorderRadius.circular(8),
       child: Container(
         width: 90,
