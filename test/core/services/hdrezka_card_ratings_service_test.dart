@@ -159,5 +159,61 @@ void main() {
         findsOneWidget,
       );
     });
+
+    testWidgets('scrolls long title smoothly when focused and stops on blur', (
+      tester,
+    ) async {
+      final focusNode = FocusNode();
+      addTearDown(focusNode.dispose);
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            generalSettingsProvider.overrideWith(
+              () => _FixedGeneralSettings('below'),
+            ),
+          ],
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 140,
+                height: 240,
+                child: MultimediaCard(
+                  imageUrl: '',
+                  title: 'Очень длинное название фильма которое точно не влезает в карточку',
+                  heroTag: 'test_marquee_card',
+                  focusNode: focusNode,
+                  onTap: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // Unfocused: static Text, no SingleChildScrollView.
+      expect(find.byType(SingleChildScrollView), findsNothing);
+
+      // Focus the card -> marquee scroll view mounts and starts scrolling.
+      focusNode.requestFocus();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.byType(SingleChildScrollView), findsOneWidget);
+
+      // Wait past initial pause (600ms) so the timer starts animateTo, then
+      // advance frames so the scroll animation progresses.
+      await tester.pump(const Duration(milliseconds: 700));
+      await tester.pump(const Duration(milliseconds: 500));
+      final scrollView = tester.widget<SingleChildScrollView>(
+        find.byType(SingleChildScrollView),
+      );
+      expect(scrollView.controller!.offset, greaterThan(0));
+
+      // Blur -> returns to static ellipsis and cancels timers cleanly.
+      focusNode.unfocus();
+      await tester.pump();
+      expect(find.byType(SingleChildScrollView), findsNothing);
+    });
   });
 }

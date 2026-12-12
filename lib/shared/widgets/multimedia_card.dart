@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -10,7 +12,7 @@ import 'cards_wrapper.dart';
 import 'shimmer_placeholder.dart';
 import 'thumbnail_error_placeholder.dart';
 
-class MultimediaCard extends ConsumerWidget {
+class MultimediaCard extends ConsumerStatefulWidget {
   final String? imageUrl;
   final String title;
   final VoidCallback onTap;
@@ -35,19 +37,33 @@ class MultimediaCard extends ConsumerWidget {
   });
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<MultimediaCard> createState() => _MultimediaCardState();
+}
+
+class _MultimediaCardState extends ConsumerState<MultimediaCard> {
+  bool _isFocused = false;
+
+  void _handleFocusChange(bool focused) {
+    if (_isFocused == focused) return;
+    setState(() {
+      _isFocused = focused;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final isDesktop = context.isDesktop;
     final cardWidth = isDesktop
-        ? (isPortrait ? 200.0 : 300.0)
-        : (isPortrait ? 130.0 : 200.0);
+        ? (widget.isPortrait ? 200.0 : 300.0)
+        : (widget.isPortrait ? 130.0 : 200.0);
 
     final titlePosition = ref.watch(
       generalSettingsProvider.select((s) => s.titlePosition),
     );
     final isInside = titlePosition == 'inside';
 
-    CardRatings? effectiveRatings = ratings;
-    final url = itemUrl;
+    CardRatings? effectiveRatings = widget.ratings;
+    final url = widget.itemUrl;
     if (url != null &&
         url.isNotEmpty &&
         !(effectiveRatings?.hasSourceRatings ?? false) &&
@@ -60,7 +76,7 @@ class MultimediaCard extends ConsumerWidget {
       }
     }
 
-    final hasYear = year != null && year! > 0;
+    final hasYear = widget.year != null && widget.year! > 0;
     final hasRatings = effectiveRatings != null && effectiveRatings.hasAny;
     final hasMetaOverlay = hasYear || hasRatings;
 
@@ -83,11 +99,11 @@ class MultimediaCard extends ConsumerWidget {
             ? constraints.maxWidth
             : cardWidth;
         return Hero(
-          tag: heroTag,
+          tag: widget.heroTag,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(12),
             child: CachedNetworkImage(
-              imageUrl: imageUrl ?? '',
+              imageUrl: widget.imageUrl ?? '',
               fit: BoxFit.cover,
               width: double.infinity,
               // Without this the source decodes whole: a `w780` TV/desktop
@@ -98,13 +114,14 @@ class MultimediaCard extends ConsumerWidget {
                 context,
                 width: boxWidth,
                 height: constraints.maxHeight,
-                sourceAspectRatio: isPortrait
+                sourceAspectRatio: widget.isPortrait
                     ? ImageUtils.posterAspectRatio
                     : ImageUtils.backdropAspectRatio,
               ),
               placeholder: (context, url) =>
                   ShimmerPlaceholder(borderRadius: 12),
-              errorWidget: (_, _, _) => ThumbnailErrorPlaceholder(label: title),
+              errorWidget: (_, _, _) =>
+                  ThumbnailErrorPlaceholder(label: widget.title),
             ),
           ),
         );
@@ -130,7 +147,7 @@ class MultimediaCard extends ConsumerWidget {
 
     final metaRow = hasMetaOverlay
         ? _PosterMetaRow(
-            year: hasYear ? year : null,
+            year: hasYear ? widget.year : null,
             ratings: hasRatings ? effectiveRatings : null,
             isDesktop: isDesktop,
           )
@@ -138,8 +155,9 @@ class MultimediaCard extends ConsumerWidget {
 
     return RepaintBoundary(
       child: CardsWrapper(
-        onTap: onTap,
-        focusNode: focusNode,
+        onTap: widget.onTap,
+        focusNode: widget.focusNode,
+        onFocusChange: _handleFocusChange,
         scaleFactor: 1.05,
         child: SizedBox(
           width: cardWidth,
@@ -197,11 +215,10 @@ class MultimediaCard extends ConsumerWidget {
       children: [
         Expanded(child: posterBox),
         const SizedBox(height: 8),
-        Text(
-          title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
+        _FocusMarqueeText(
+          text: widget.title,
           style: titleTextStyle,
+          focused: _isFocused,
         ),
       ],
     );
@@ -240,18 +257,198 @@ class MultimediaCard extends ConsumerWidget {
                   metaRow,
                   const SizedBox(height: 4),
                 ],
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
+                _FocusMarqueeText(
+                  text: widget.title,
                   style: titleTextStyle,
+                  focused: _isFocused,
+                  textAlign: TextAlign.center,
                 ),
               ],
             ),
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Smoothly scrolls overflowing single-line titles horizontally while [focused]
+/// is true, and falls back to static `TextOverflow.ellipsis` otherwise.
+class _FocusMarqueeText extends StatefulWidget {
+  final String text;
+  final TextStyle style;
+  final bool focused;
+  final TextAlign textAlign;
+
+  const _FocusMarqueeText({
+    required this.text,
+    required this.style,
+    required this.focused,
+    this.textAlign = TextAlign.start,
+  });
+
+  @override
+  State<_FocusMarqueeText> createState() => _FocusMarqueeTextState();
+}
+
+class _FocusMarqueeTextState extends State<_FocusMarqueeText> {
+  static const double _pixelsPerSecond = 40.0;
+  static const Duration _initialPause = Duration(milliseconds: 600);
+  static const Duration _endPause = Duration(milliseconds: 1200);
+  static const Duration _returnDuration = Duration(milliseconds: 550);
+  static const Duration _loopPause = Duration(milliseconds: 900);
+
+  ScrollController? _scrollController;
+  Timer? _timer;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.focused) {
+      _startMarquee();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _FocusMarqueeText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.focused != oldWidget.focused ||
+        widget.text != oldWidget.text ||
+        widget.style != oldWidget.style) {
+      if (widget.focused) {
+        _startMarquee();
+      } else {
+        _stopMarquee();
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopMarquee();
+    _scrollController?.dispose();
+    _scrollController = null;
+    super.dispose();
+  }
+
+  void _startMarquee() {
+    _timer?.cancel();
+    _timer = null;
+    final gen = ++_generation;
+    _scrollController ??= ScrollController();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || gen != _generation) return;
+      final ctrl = _scrollController;
+      if (ctrl == null || !ctrl.hasClients) return;
+      if (ctrl.offset != 0.0) {
+        ctrl.jumpTo(0.0);
+      }
+      _scheduleForward(gen, _initialPause);
+    });
+  }
+
+  void _stopMarquee() {
+    _generation++;
+    _timer?.cancel();
+    _timer = null;
+    final ctrl = _scrollController;
+    if (ctrl != null && ctrl.hasClients && ctrl.offset != 0.0) {
+      ctrl.jumpTo(0.0);
+    }
+  }
+
+  void _scheduleForward(int gen, Duration delay) {
+    _timer?.cancel();
+    _timer = Timer(delay, () async {
+      if (!mounted || gen != _generation) return;
+      final ctrl = _scrollController;
+      if (ctrl == null || !ctrl.hasClients) return;
+      final maxExtent = ctrl.position.maxScrollExtent;
+      if (maxExtent <= 1.0) return;
+
+      final durationMs = ((maxExtent / _pixelsPerSecond) * 1000)
+          .round()
+          .clamp(600, 12000);
+      try {
+        await ctrl.animateTo(
+          maxExtent,
+          duration: Duration(milliseconds: durationMs),
+          curve: Curves.linear,
+        );
+      } catch (_) {
+        return;
+      }
+      if (!mounted || gen != _generation) return;
+
+      _timer = Timer(_endPause, () async {
+        if (!mounted || gen != _generation) return;
+        final c = _scrollController;
+        if (c == null || !c.hasClients) return;
+        try {
+          await c.animateTo(
+            0.0,
+            duration: _returnDuration,
+            curve: Curves.easeInOut,
+          );
+        } catch (_) {
+          return;
+        }
+        if (!mounted || gen != _generation) return;
+        _scheduleForward(gen, _loopPause);
+      });
+    });
+  }
+
+  bool _doesTextOverflow(BuildContext context, double maxWidth) {
+    if (!maxWidth.isFinite || maxWidth <= 0) return false;
+    final painter = TextPainter(
+      text: TextSpan(text: widget.text, style: widget.style),
+      maxLines: 1,
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    )..layout(minWidth: 0, maxWidth: double.infinity);
+    final overflows = painter.width > maxWidth + 1.0;
+    painter.dispose();
+    return overflows;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.focused) {
+      return Text(
+        widget.text,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        textAlign: widget.textAlign,
+        style: widget.style,
+      );
+    }
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (!_doesTextOverflow(context, constraints.maxWidth)) {
+          return Text(
+            widget.text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: widget.textAlign,
+            style: widget.style,
+          );
+        }
+        _scrollController ??= ScrollController();
+        return SingleChildScrollView(
+          controller: _scrollController,
+          scrollDirection: Axis.horizontal,
+          physics: const NeverScrollableScrollPhysics(),
+          child: Text(
+            widget.text,
+            maxLines: 1,
+            softWrap: false,
+            style: widget.style,
+          ),
+        );
+      },
     );
   }
 }
