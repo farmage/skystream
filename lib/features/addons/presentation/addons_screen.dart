@@ -480,7 +480,7 @@ class _CatalogCarouselSection extends ConsumerWidget {
 
 Widget _buildCarouselShimmer(BuildContext context) {
   final size = MediaQuery.sizeOf(context);
-  final heroHeight = size.height * 0.60;
+  final heroHeight = ExploreCarousel.heroHeightFor(size);
   final isDesktop =
       size.width > LayoutConstants.exploreCarouselDesktopBreakpoint;
 

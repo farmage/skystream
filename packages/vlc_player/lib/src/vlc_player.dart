@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 
 import 'vlc_player_config.dart';
@@ -225,15 +227,35 @@ class _VlcPlayerState extends State<VlcPlayer> {
       return ColoredBox(
         color: widget.backgroundColor,
         child: _excludeFromFocus(
-          AndroidView(
+          PlatformViewLink(
             key: ValueKey<String>(_platformViewKey),
             viewType: _viewType,
-            creationParams: <String, Object?>{
-              'options': widget.controller.options,
-              'fit': widget.fit.name,
+            surfaceFactory: (context, controller) {
+              return AndroidViewSurface(
+                controller: controller as AndroidViewController,
+                gestureRecognizers:
+                    const <Factory<OneSequenceGestureRecognizer>>{},
+                hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+              );
             },
-            creationParamsCodec: const StandardMessageCodec(),
-            onPlatformViewCreated: _handlePlatformViewCreated,
+            onCreatePlatformView: (params) {
+              return PlatformViewsService.initExpensiveAndroidView(
+                id: params.id,
+                viewType: _viewType,
+                layoutDirection: TextDirection.ltr,
+                creationParams: <String, Object?>{
+                  'options': widget.controller.options,
+                  'fit': widget.fit.name,
+                },
+                creationParamsCodec: const StandardMessageCodec(),
+                onFocus: () => params.onFocusChanged(true),
+              )
+                ..addOnPlatformViewCreatedListener(
+                  params.onPlatformViewCreated,
+                )
+                ..addOnPlatformViewCreatedListener(_handlePlatformViewCreated)
+                ..create();
+            },
           ),
         ),
       );

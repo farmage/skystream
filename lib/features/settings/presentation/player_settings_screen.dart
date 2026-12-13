@@ -226,6 +226,41 @@ class PlayerSettingsScreen extends ConsumerWidget {
                             !playerSettings.hardwareDecoding,
                           ),
                     ),
+                  if (_switchReachesDecoder(context))
+                    SettingsTile(
+                      icon: Icons.surround_sound_rounded,
+                      title: 'Audio passthrough',
+                      subtitle: playerSettings.audioPassthrough
+                          ? 'AC-3 / E-AC-3 / DTS via hardware decoder / HDMI'
+                          : 'Software PCM decode only',
+                      trailing: Switch(
+                        value: playerSettings.audioPassthrough,
+                        onChanged: (val) => ref
+                            .read(playerSettingsProvider.notifier)
+                            .setAudioPassthrough(val),
+                      ),
+                      onTap: () => ref
+                          .read(playerSettingsProvider.notifier)
+                          .setAudioPassthrough(
+                            !playerSettings.audioPassthrough,
+                          ),
+                    ),
+                  SettingsTile(
+                    icon: Icons.graphic_eq_rounded,
+                    title: 'Dialogue boost (DRC)',
+                    subtitle: playerSettings.audioDrc
+                        ? 'Levels 5.1 speech & loud effects for TV speakers'
+                        : 'Original cinema dynamic range',
+                    trailing: Switch(
+                      value: playerSettings.audioDrc,
+                      onChanged: (val) => ref
+                          .read(playerSettingsProvider.notifier)
+                          .setAudioDrc(val),
+                    ),
+                    onTap: () => ref
+                        .read(playerSettingsProvider.notifier)
+                        .setAudioDrc(!playerSettings.audioDrc),
+                  ),
                   SettingsTile(
                     icon: Icons.volume_up_rounded,
                     title: 'Maximum volume',

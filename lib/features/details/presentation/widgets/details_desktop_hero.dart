@@ -7,6 +7,7 @@ import '../../../../core/domain/entity/multimedia_item.dart';
 import '../../../../core/utils/image_fallbacks.dart';
 import '../../../../shared/widgets/thumbnail_error_placeholder.dart';
 import '../../../../shared/widgets/expandable_text.dart';
+import '../../../../shared/widgets/tv_top_scroll_guard.dart';
 import 'premium_details_widgets.dart';
 import 'details_layout_widgets.dart';
 import '../../../../core/services/notification_service.dart';
@@ -150,8 +151,10 @@ class DetailsDesktopHero extends ConsumerWidget {
 
         // ── Layer 4: Scrollable content ──
         Positioned.fill(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 60, vertical: 60),
+          child: TvTopScrollGuard(
+            builder: (context, scrollController) => SingleChildScrollView(
+              controller: scrollController,
+              padding: const EdgeInsets.symmetric(horizontal: 60, vertical: 60),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -236,6 +239,7 @@ class DetailsDesktopHero extends ConsumerWidget {
                 // ── Content below hero (full width) ──
                 child,
               ],
+            ),
             ),
           ),
         ),

@@ -44,20 +44,46 @@ bool softwareDecodeFor({
 }) => platform == TargetPlatform.android && !hardwareDecoding;
 
 /// Options for the whole player, by platform.
-List<String> playerInstanceOptions(TargetPlatform platform) =>
-    switch (platform) {
-      // AudioTrack first: libvlc-android otherwise picks OpenSL ES on Amazon
-      // devices, which is stereo only. OpenSL ES stays as the fallback for an
-      // AudioTrack that can't open.
-      TargetPlatform.android => const <String>[
-        '--aout=android_audiotrack,opensles',
-      ],
-      // Both convert every frame to RGBA on the CPU; fast bilinear measured
-      // half as many frames again at 4K.
-      TargetPlatform.windows ||
-      TargetPlatform.linux => const <String>['--swscale-mode=0'],
-      _ => const <String>[],
-    };
+///
+/// - [audioPassthrough]: on Android, enables `--spdif` so AC-3, E-AC-3 and DTS
+///   bitstreams reach the device's hardware decoder (e.g. Dolby MS12) or HDMI
+///   receiver when the output port advertises them.
+/// - [audioDrc]: enables VLC's dynamic range compressor, FFmpeg's AC-3/E-AC-3
+///   `drc_scale=1` and clean Lo/Ro stereo downmix (`--force-dolby-surround=2`)
+///   so 5.1 dialogue stays audible on TV/built-in speakers without loud effects
+///   overpowering speech.
+List<String> playerInstanceOptions(
+  TargetPlatform platform, {
+  bool audioPassthrough = false,
+  bool audioDrc = false,
+}) => <String>[
+  ...switch (platform) {
+    // AudioTrack first: libvlc-android otherwise picks OpenSL ES on Amazon
+    // devices, which is stereo only. OpenSL ES stays as the fallback for an
+    // AudioTrack that can't open.
+    TargetPlatform.android => <String>[
+      '--aout=android_audiotrack,opensles',
+      if (audioPassthrough) '--spdif',
+    ],
+    // Both convert every frame to RGBA on the CPU; fast bilinear measured
+    // half as many frames again at 4K.
+    TargetPlatform.windows ||
+    TargetPlatform.linux => const <String>['--swscale-mode=0'],
+    _ => const <String>[],
+  },
+  if (audioDrc) ...const <String>[
+    '--audio-filter=compressor',
+    '--compressor-rms-peak=0.2',
+    '--compressor-attack=25',
+    '--compressor-release=250',
+    '--compressor-threshold=-24',
+    '--compressor-ratio=4',
+    '--compressor-knee=5',
+    '--compressor-makeup-gain=8',
+    '--avcodec-options={drc_scale=1}',
+    '--force-dolby-surround=2',
+  ],
+];
 
 /// The options for one media.
 ///

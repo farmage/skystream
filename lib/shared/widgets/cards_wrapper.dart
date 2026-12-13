@@ -242,7 +242,12 @@ class _CardsWrapperState extends State<CardsWrapper>
                     .dy;
                 final bottom = top + targetRo.size.height;
                 final viewportH = scrollBox.size.height;
-                if (top < 0 || bottom > viewportH) {
+                // Keep a 56 dp safety margin at top (section header) and
+                // bottom (48 dp bottom fade gradient + outside focus ring)
+                // so a focused row is never left flush against the screen
+                // edge or dimmed under the bottom scrim.
+                const double edgeMargin = 56.0;
+                if (top < edgeMargin || bottom > viewportH - edgeMargin) {
                   vScroll.position.ensureVisible(
                     targetRo,
                     alignment: 0.5,

@@ -7,6 +7,7 @@ import '../../../core/router/app_router.dart';
 import '../../../core/services/actor_details_service.dart';
 import '../../../core/utils/responsive_breakpoints.dart';
 import '../../../shared/widgets/cards_wrapper.dart';
+import '../../../shared/widgets/tv_top_scroll_guard.dart';
 import '../../../shared/widgets/multimedia_card.dart';
 
 /// Displays an actor/director profile (photo, biographical facts, short
@@ -121,8 +122,10 @@ class _ActorDetailsScreenState extends ConsumerState<ActorDetailsScreen> {
     final displayedItems =
         selectedSection?.items ?? profile.allUniqueItems;
 
-    return CustomScrollView(
-      slivers: [
+    return TvTopScrollGuard(
+      builder: (context, scrollController) => CustomScrollView(
+        controller: scrollController,
+        slivers: [
         SliverToBoxAdapter(
           child: Padding(
             padding: EdgeInsets.fromLTRB(
@@ -206,7 +209,8 @@ class _ActorDetailsScreenState extends ConsumerState<ActorDetailsScreen> {
               }, childCount: displayedItems.length),
             ),
           ),
-      ],
+        ],
+      ),
     );
   }
 

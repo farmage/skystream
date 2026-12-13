@@ -8,6 +8,7 @@ import io.flutter.plugin.platform.PlatformViewFactory
 
 internal class VlcPlayerViewFactory(
     private val messenger: BinaryMessenger,
+    private val displayFrameRate: VlcDisplayFrameRate? = null,
     private val onCreate: (Long, VlcPlayerPlatformView) -> Unit,
     private val onDispose: (Long, VlcPlayerPlatformView) -> Unit,
 ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
@@ -20,6 +21,7 @@ internal class VlcPlayerViewFactory(
             readFit(args),
             VlcRenderTarget.VideoLayout(viewContext),
             onDispose,
+            displayFrameRate,
         )
         onCreate(viewId.toLong(), view)
         return view

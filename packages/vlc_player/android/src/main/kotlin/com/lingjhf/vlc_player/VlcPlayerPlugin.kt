@@ -19,6 +19,7 @@ class VlcPlayerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activity
     private var systemVolume: VlcSystemVolume? = null
     private var systemVolumeEvents: EventChannel? = null
     private val screenBrightness = VlcScreenBrightness()
+    private val displayFrameRate = VlcDisplayFrameRate()
 
     // Texture players count down from -1 so their ids can never collide with
     // the platform-view ids the engine mints, which count up from 0. Both
@@ -41,6 +42,7 @@ class VlcPlayerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activity
             VIEW_TYPE,
             VlcPlayerViewFactory(
                 messenger,
+                displayFrameRate = displayFrameRate,
                 onCreate = { viewId, player ->
                     players.remove(viewId)?.dispose()
                     players[viewId] = player
@@ -250,6 +252,7 @@ class VlcPlayerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activity
 
     private fun attach(activity: Activity?) {
         screenBrightness.activity = activity
+        displayFrameRate.activity = activity
         systemVolume?.attach(activity)
     }
 
@@ -322,6 +325,7 @@ class VlcPlayerPlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Activity
                     players.remove(id)
                 }
             },
+            displayFrameRate = displayFrameRate,
         )
         players[viewId] = player
         result.success(mapOf("viewId" to viewId, "textureId" to producer.id()))

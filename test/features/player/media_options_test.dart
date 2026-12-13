@@ -139,6 +139,32 @@ void main() {
     expect(playerInstanceOptions(TargetPlatform.iOS), isEmpty);
   });
 
+  test('audio passthrough and DRC options', () {
+    expect(
+      playerInstanceOptions(
+        TargetPlatform.android,
+        audioPassthrough: true,
+      ),
+      ['--aout=android_audiotrack,opensles', '--spdif'],
+    );
+    expect(
+      playerInstanceOptions(
+        TargetPlatform.macOS,
+        audioPassthrough: true,
+      ),
+      isEmpty,
+    );
+    final withDrc = playerInstanceOptions(
+      TargetPlatform.android,
+      audioPassthrough: true,
+      audioDrc: true,
+    );
+    expect(withDrc, contains('--spdif'));
+    expect(withDrc, contains('--audio-filter=compressor'));
+    expect(withDrc, contains('--avcodec-options={drc_scale=1}'));
+    expect(withDrc, contains('--force-dolby-surround=2'));
+  });
+
   test('a DASH manifest, directly or through the local proxy', () {
     expect(looksLikeDash(Uri.parse('https://cdn.test/a/manifest.mpd')), isTrue);
     expect(

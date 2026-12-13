@@ -3,6 +3,7 @@ package com.lingjhf.vlc_player
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
@@ -53,6 +54,7 @@ internal class VlcPlayerPlatformView(
     fit: String,
     private val target: VlcRenderTarget,
     private val onDispose: (Long, VlcPlayerPlatformView) -> Unit,
+    private val displayFrameRate: VlcDisplayFrameRate? = null,
 ) : PlatformView {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val videoLayouts = target as? VlcRenderTarget.VideoLayout
@@ -268,6 +270,9 @@ internal class VlcPlayerPlatformView(
     /// caching the track lists knows to refetch. Monotonic for the life of
     /// this player.
     private var trackRevision = 0
+    private val isTelevision: Boolean =
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+
     private var viewsAttached = false
     private var detachingViews = false
     private var attachViewsPosted = false
@@ -709,6 +714,7 @@ internal class VlcPlayerPlatformView(
         if (!ensureActive(result)) {
             return
         }
+        displayFrameRate?.reset()
         audioFocus.abandon()
         clearInterruption()
         playRequests.cancel()
@@ -1265,6 +1271,7 @@ internal class VlcPlayerPlatformView(
         playRequests.cancel()
         pictureHold.release()
         releaseHeldPicture(now = true)
+        displayFrameRate?.reset()
         audioFocus.dispose()
         eventChannel.setStreamHandler(null)
         mediaPlayer.setEventListener(null)
@@ -1650,7 +1657,12 @@ internal class VlcPlayerPlatformView(
                     return
                 }
                 releaseViews()
-                mediaPlayer.attachViews(layout, null, false, true)
+                // On Android TV, use SurfaceView (useTextureView = false) so
+                // MediaCodec renders directly to the HWC hardware overlay
+                // plane without TextureView's SurfaceTexture -> main Looper ->
+                // RenderThread copy (which can slip into 2-vsync / 12 FPS lock
+                // on a 23.976 Hz display).
+                mediaPlayer.attachViews(layout, null, false, !isTelevision)
                 mediaPlayer.setVideoScale(videoScale)
                 watchFirstPicture(mediaPlayer, layout)
             }
@@ -1791,6 +1803,7 @@ internal class VlcPlayerPlatformView(
                 return@enqueueCommand
             }
             var updated = false
+            var videoFps = 0f
             try {
                 withRetainedPlayer(player) { p ->
                     val audioDelay = p.audioDelay
@@ -1798,6 +1811,9 @@ internal class VlcPlayerPlatformView(
                     val audioTrack = p.audioTrack
                     val spuTrack = p.spuTrack
                     val videoTrack = sizedVideoTrackFor(p)
+                    if (videoTrack != null && videoTrack.frameRateNum > 0 && videoTrack.frameRateDen > 0) {
+                        videoFps = videoTrack.frameRateNum.toFloat() / videoTrack.frameRateDen.toFloat()
+                    }
                     updated = snapshotCache.onPropertiesRefreshed(
                         expectedGeneration = expectedGeneration,
                         audioDelay = audioDelay,
@@ -1812,10 +1828,15 @@ internal class VlcPlayerPlatformView(
             } catch (_: RuntimeException) {
                 return@enqueueCommand
             }
-            if (updated) {
+            if (updated || videoFps > 0f) {
                 mainHandler.post {
                     if (!disposed && activeGeneration.get() == expectedGeneration) {
-                        sendSnapshot()
+                        if (videoFps > 0f) {
+                            displayFrameRate?.apply(videoFps)
+                        }
+                        if (updated) {
+                            sendSnapshot()
+                        }
                     }
                 }
             }

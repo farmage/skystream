@@ -36,6 +36,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../core/router/app_router.dart';
@@ -54,7 +55,7 @@ const double kTvLogicalWidth = 1280;
 /// A pass-through unless [enabled]; the caller decides, because "is this a
 /// television" is [DeviceProfile]'s answer and this widget has no business
 /// asking it a second time.
-class TvLogicalScale extends StatelessWidget {
+class TvLogicalScale extends StatefulWidget {
   const TvLogicalScale({
     required this.enabled,
     required this.child,
@@ -75,8 +76,68 @@ class TvLogicalScale extends StatelessWidget {
   final Widget child;
 
   @override
+  State<TvLogicalScale> createState() => _TvLogicalScaleState();
+}
+
+class _TvLogicalScaleState extends State<TvLogicalScale> {
+  /// Preserves [widget.child]'s element subtree (the app's [Router] and
+  /// [Navigator]) across transitions between scaled and unscaled trees.
+  ///
+  /// Without a [GlobalKey], toggling between bare `widget.child` and
+  /// `MediaQuery -> FittedBox -> SizedBox -> widget.child` disposes and
+  /// remounts the entire [Navigator], which interrupts an in-flight
+  /// `Navigator.pop()` from `/player` and re-opens `/player` from scratch.
+  final GlobalKey _childKey = GlobalKey(debugLabel: 'TvLogicalScale.child');
+
+  bool _playerOnTop = false;
+
+  static bool _readPlayerOnTop(GoRouter? router) =>
+      router != null && playerRouteIsOnTop(router);
+
+  @override
+  void initState() {
+    super.initState();
+    _playerOnTop = _readPlayerOnTop(widget.router);
+    widget.router?.routerDelegate.addListener(_onRouteChanged);
+  }
+
+  @override
+  void didUpdateWidget(TvLogicalScale oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.router != widget.router) {
+      oldWidget.router?.routerDelegate.removeListener(_onRouteChanged);
+      _playerOnTop = _readPlayerOnTop(widget.router);
+      widget.router?.routerDelegate.addListener(_onRouteChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.router?.routerDelegate.removeListener(_onRouteChanged);
+    super.dispose();
+  }
+
+  void _onRouteChanged() {
+    final next = _readPlayerOnTop(widget.router);
+    if (next == _playerOnTop) return;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final current = _readPlayerOnTop(widget.router);
+        if (current != _playerOnTop) {
+          setState(() => _playerOnTop = current);
+        }
+      });
+    } else {
+      setState(() => _playerOnTop = next);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    if (!enabled) return child;
+    final child = KeyedSubtree(key: _childKey, child: widget.child);
+    if (!widget.enabled) return child;
 
     final media = MediaQuery.of(context);
     final size = media.size;
@@ -86,13 +147,12 @@ class TvLogicalScale extends StatelessWidget {
 
     // The video is a platform view and must be laid out at the panel's own
     // resolution; see this file's header.
-    final router = this.router;
-    if (router != null && playerRouteIsOnTop(router)) return child;
+    if (_playerOnTop || _readPlayerOnTop(widget.router)) return child;
 
     // The factor the finished tree is *painted* at. A 960 dp panel laying out
     // in 1280 dp draws at 0.75, which is the whole point: three quarters of
     // the size means a third more of everything on screen.
-    final scale = size.width / logicalWidth;
+    final scale = size.width / widget.logicalWidth;
 
     // Leave a screen that already has the room alone. A window wider than the
     // target would have to be scaled *up* to reach it, which would magnify a
@@ -107,7 +167,8 @@ class TvLogicalScale extends StatelessWidget {
     return MediaQuery(
       // Every inset is in the same logical pixels the size is, so each one has
       // to travel with it - a safe-area padding left at the panel's scale
-      // would reserve three times the band it means.
+      // would reserve three times the band it means once the subtree is scaled
+      // back up.
       data: media.copyWith(
         size: logical,
         padding: media.padding / scale,

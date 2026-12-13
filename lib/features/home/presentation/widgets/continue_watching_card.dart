@@ -324,6 +324,61 @@ class _ContinueWatchingCardState extends ConsumerState<ContinueWatchingCard> {
                     },
                   ),
                   ListTile(
+                    leading: Icon(
+                      Icons.delete_sweep_outlined,
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+                    title: Text(
+                      AppLocalizations.of(context)!.clearAllHistory,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                    onTap: () {
+                      final l10n = AppLocalizations.of(context)!;
+                      final outerContext = this.context;
+                      Navigator.pop(context);
+                      unawaited(
+                        showDialog<void>(
+                          context: outerContext,
+                          builder: (dialogContext) => AlertDialog(
+                            title: Text(l10n.clearAllHistory),
+                            content: Text(l10n.confirmClearHistory),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(dialogContext),
+                                child: Text(l10n.cancel),
+                              ),
+                              TextButton(
+                                onPressed: () {
+                                  ref
+                                      .read(watchHistoryProvider.notifier)
+                                      .clearAllHistory();
+                                  Navigator.pop(dialogContext);
+                                  ref
+                                      .read(notificationServiceProvider)
+                                      .showSuccess(
+                                        l10n.watchHistoryCleared,
+                                        title: 'Watch History',
+                                        icon: Icons.delete_sweep_rounded,
+                                      );
+                                },
+                                child: Text(
+                                  l10n.clearAll,
+                                  style: TextStyle(
+                                    color: Theme.of(
+                                      dialogContext,
+                                    ).colorScheme.error,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                  ListTile(
                     leading: const Icon(Icons.close),
                     title: Text(AppLocalizations.of(context)!.cancel),
                     onTap: () => Navigator.pop(context),

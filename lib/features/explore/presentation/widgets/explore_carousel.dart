@@ -45,6 +45,17 @@ class ExploreCarousel extends ConsumerStatefulWidget {
   /// [deviceProfileProvider]'s `isTv` flag (defaulting to `false`).
   final bool? lightweightEffects;
 
+  /// Height of the hero banner for a viewport of [size].
+  ///
+  /// Widescreen/TV viewports use 46% of viewport height so the first row below
+  /// the hero (e.g. Continue Watching on Home) fits cleanly above the bottom
+  /// edge instead of being clipped. Portrait/mobile keeps 60%.
+  static double heroHeightFor(Size size) {
+    final isDesktop =
+        size.width > LayoutConstants.exploreCarouselDesktopBreakpoint;
+    return size.height * (isDesktop ? 0.46 : 0.60);
+  }
+
   const ExploreCarousel({
     super.key,
     required this.movies,
@@ -63,6 +74,10 @@ class ExploreCarousel extends ConsumerStatefulWidget {
 // they're const-constructible and stable across rebuilds.
 class _CarouselUpIntent extends Intent {
   const _CarouselUpIntent();
+}
+
+class _CarouselDownIntent extends Intent {
+  const _CarouselDownIntent();
 }
 
 class _CarouselPrevIntent extends Intent {
@@ -209,6 +224,51 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
     }
   }
 
+  /// Moves focus from the full-width hero banner to the leftmost focusable
+  /// item of the first row directly beneath it.
+  ///
+  /// Flutter's default directional traversal picks the candidate closest to
+  /// the hero's horizontal center, which lands on the middle card of a
+  /// horizontal rail instead of index 0.
+  void _focusFirstBelow() {
+    final scope = _carouselFocusNode.enclosingScope;
+    final heroRect = _carouselFocusNode.rect;
+    if (scope != null && heroRect.height > 0) {
+      final below = scope.traversalDescendants
+          .where((node) {
+            if (node == _carouselFocusNode || !node.canRequestFocus) {
+              return false;
+            }
+            final r = node.rect;
+            if (r.width <= 0 || r.height <= 0) return false;
+            return r.top >= heroRect.bottom - 1 &&
+                r.right > heroRect.left &&
+                r.left < heroRect.right;
+          })
+          .toList(growable: false);
+
+      if (below.isNotEmpty) {
+        var minTop = below.first.rect.top;
+        for (final node in below) {
+          if (node.rect.top < minTop) minTop = node.rect.top;
+        }
+        FocusNode? leftmost;
+        for (final node in below) {
+          if ((node.rect.top - minTop).abs() < 40) {
+            if (leftmost == null || node.rect.left < leftmost.rect.left) {
+              leftmost = node;
+            }
+          }
+        }
+        if (leftmost != null) {
+          leftmost.requestFocus();
+          return;
+        }
+      }
+    }
+    _carouselFocusNode.focusInDirection(TraversalDirection.down);
+  }
+
   @override
   void dispose() {
     _transitionController.dispose();
@@ -225,7 +285,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
     if (widget.movies.isEmpty) return const SizedBox.shrink();
 
     final size = MediaQuery.sizeOf(context);
-    final heroHeight = size.height * 0.60;
+    final heroHeight = ExploreCarousel.heroHeightFor(size);
     // The wide hero layout is a size decision. A television reports 960 dp,
     // which is already past this 900 dp breakpoint, so the device clause that
     // used to be OR-ed in here could never change the answer for one.
@@ -273,6 +333,7 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
           SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
           SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
           SingleActivator(LogicalKeyboardKey.arrowUp): _CarouselUpIntent(),
+          SingleActivator(LogicalKeyboardKey.arrowDown): _CarouselDownIntent(),
           SingleActivator(LogicalKeyboardKey.arrowLeft): _CarouselPrevIntent(),
           SingleActivator(LogicalKeyboardKey.arrowRight): _CarouselNextIntent(),
         },
@@ -286,6 +347,12 @@ class _ExploreCarouselState extends ConsumerState<ExploreCarousel>
           _CarouselUpIntent: CallbackAction<_CarouselUpIntent>(
             onInvoke: (_) {
               widget.onNavigateUp?.call();
+              return null;
+            },
+          ),
+          _CarouselDownIntent: CallbackAction<_CarouselDownIntent>(
+            onInvoke: (_) {
+              _focusFirstBelow();
               return null;
             },
           ),

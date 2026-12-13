@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 import 'package:skystream/shared/widgets/tv_logical_scale.dart';
 
 /// A television reports about 960 dp of width whatever its panel is, so the
@@ -157,4 +158,149 @@ void main() {
 
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('steps aside when /player is pushed and re-engages on pop', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(960, 540);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final router = GoRouter(
+      initialLocation: '/',
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => const SizedBox.expand(
+            child: ColoredBox(color: Color(0xFF000000), key: Key('home')),
+          ),
+        ),
+        GoRoute(
+          path: '/player',
+          builder: (_, _) => const SizedBox.expand(
+            child: ColoredBox(color: Color(0xFF111111), key: Key('player')),
+          ),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp.router(
+        routerConfig: router,
+        builder: (context, child) => TvLogicalScale(
+          enabled: true,
+          router: router,
+          child: child!,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(
+      MediaQuery.sizeOf(tester.element(find.byKey(const Key('home')))).width,
+      kTvLogicalWidth,
+    );
+    expect(find.byType(FittedBox), findsOneWidget);
+
+    router.push('/player');
+    await tester.pumpAndSettle();
+
+    expect(
+      MediaQuery.sizeOf(tester.element(find.byKey(const Key('player')))).width,
+      960,
+      reason: 'player must lay out at native panel resolution (no 1440p overscale)',
+    );
+    expect(find.byType(FittedBox), findsNothing);
+
+    router.pop();
+    await tester.pumpAndSettle();
+
+    expect(
+      MediaQuery.sizeOf(tester.element(find.byKey(const Key('home')))).width,
+      kTvLogicalWidth,
+    );
+    expect(find.byType(FittedBox), findsOneWidget);
+  });
+
+  testWidgets('does not remount routes or re-open /player on Navigator.pop', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(960, 540);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    var homeInits = 0;
+    var playerInits = 0;
+
+    final router = GoRouter(
+      initialLocation: '/',
+      routes: [
+        GoRoute(
+          path: '/',
+          builder: (_, _) => _InitCounter(
+            key: const Key('home'),
+            onInit: () => homeInits++,
+          ),
+        ),
+        GoRoute(
+          path: '/player',
+          builder: (_, _) => _InitCounter(
+            key: const Key('player'),
+            onInit: () => playerInits++,
+          ),
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp.router(
+        routerConfig: router,
+        builder: (context, child) => TvLogicalScale(
+          enabled: true,
+          router: router,
+          child: child!,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(homeInits, 1);
+    expect(playerInits, 0);
+
+    router.push('/player');
+    await tester.pumpAndSettle();
+
+    expect(homeInits, 1, reason: 'pushing /player must not remount home');
+    expect(playerInits, 1, reason: '/player must initialize exactly once');
+
+    Navigator.of(tester.element(find.byKey(const Key('player')))).pop();
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('player')), findsNothing);
+    expect(find.byKey(const Key('home')), findsOneWidget);
+    expect(homeInits, 1, reason: 'popping /player must not remount home');
+    expect(playerInits, 1, reason: 'popping /player must not re-open /player');
+  });
+}
+
+class _InitCounter extends StatefulWidget {
+  const _InitCounter({required this.onInit, super.key});
+
+  final VoidCallback onInit;
+
+  @override
+  State<_InitCounter> createState() => _InitCounterState();
+}
+
+class _InitCounterState extends State<_InitCounter> {
+  @override
+  void initState() {
+    super.initState();
+    widget.onInit();
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.expand();
 }
