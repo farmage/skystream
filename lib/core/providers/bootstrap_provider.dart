@@ -1,7 +1,9 @@
 import 'dart:io';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import '../config/gemini_config.dart';
 import '../config/tmdb_config.dart';
 import '../storage/storage_service.dart';
 import '../network/doh_service.dart';
@@ -41,6 +43,12 @@ class Bootstrap extends _$Bootstrap {
         talker.info('Bootstrap: Loaded user TMDB API key from Settings');
       }
 
+      final savedGeminiKey = storageService.getString('gemini_api_key');
+      if (savedGeminiKey != null && savedGeminiKey.trim().isNotEmpty) {
+        GeminiConfig.setUserApiKey(savedGeminiKey);
+        talker.info('Bootstrap: Loaded user Gemini API key from Settings');
+      }
+
       try {
         final prefs = await SharedPreferences.getInstance();
         final savedNuvioKey = prefs.getString('nuvio_tmdb_api_key');
@@ -49,6 +57,14 @@ class Bootstrap extends _$Bootstrap {
           talker.info('Bootstrap: Loaded user TMDB API key from Nuvio');
         }
       } catch (_) {}
+
+      if (Platform.isAndroid && TmdbConfig.apiKey.isNotEmpty) {
+        try {
+          await const MethodChannel(
+            'dev.akash.skystream/native_config',
+          ).invokeMethod<void>('setTmdbApiKey', {'key': TmdbConfig.apiKey});
+        } catch (_) {}
+      }
 
       talker.info('Bootstrap: Initialization complete');
     } catch (e, st) {

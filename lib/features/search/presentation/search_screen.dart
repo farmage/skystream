@@ -4,11 +4,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/config/gemini_config.dart';
 import '../../../core/extensions/extension_manager.dart';
+import '../../../core/services/gemini_discovery_service.dart';
 import '../../../core/utils/layout_constants.dart';
 import '../../../core/utils/responsive_breakpoints.dart';
 import 'search_history_provider.dart';
 import 'search_provider.dart';
+import 'search_sources.dart';
 import '../../../l10n/generated/app_localizations.dart';
 import 'widgets/search_result_section.dart';
 import 'widgets/search_header_bar.dart';
@@ -44,6 +47,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   ///
   /// Opens when the field takes focus or the text changes; closes on submit.
   bool _isPanelOpen = false;
+  bool _suppressTextPanelOpen = false;
 
   @override
   void initState() {
@@ -193,7 +197,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       node.canRequestFocus;
 
   void _onTextChanged() {
-    if (!mounted) return;
+    if (!mounted || _suppressTextPanelOpen) return;
     // Typing always reopens the panel: a user editing a committed query is
     // starting a new search, and wants the recents and suggestions back.
     setState(() => _isPanelOpen = true);
@@ -292,6 +296,22 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // Keep the text field synced when a query is committed externally
+    // (e.g. Android TV ACTION_SEARCH / voice deep links).
+    ref.listen<String>(searchQueryProvider, (_, next) {
+      if (_controller.text != next) {
+        _suppressTextPanelOpen = true;
+        _controller.value = TextEditingValue(
+          text: next,
+          selection: TextSelection.collapsed(offset: next.length),
+        );
+        _suppressTextPanelOpen = false;
+        if (_isPanelOpen) {
+          setState(() => _isPanelOpen = false);
+        }
+      }
+    });
+
     // Size question, asked of the size: a 960 dp television clears the
     // tablet breakpoint like any other big window.
     final isWidescreen = context.isTabletOrLarger;
@@ -655,11 +675,28 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
             itemCount: state.results.length,
             itemBuilder: (context, index) {
               final pResult = state.results[index];
+              final isGemini = pResult.kind == SearchSourceKind.gemini;
+              final geminiService = isGemini
+                  ? ref.read(geminiDiscoveryServiceProvider)
+                  : null;
+              final turnCount = geminiService?.turnCount ?? 0;
               return SearchResultSection(
                 key: ValueKey(pResult.providerId),
                 providerName: pResult.providerName,
                 providerId: pResult.providerId,
                 results: pResult.results,
+                subtitle: pResult.subtitle,
+                actionLabel: isGemini && turnCount > 0
+                    ? 'New chat ($turnCount)'
+                    : null,
+                onAction: isGemini && turnCount > 0
+                    ? () {
+                        geminiService!.clearHistory();
+                        _controller.clear();
+                        ref.read(searchQueryProvider.notifier).set('');
+                        _focusNode.requestFocus();
+                      }
+                    : null,
                 kind: pResult.kind,
                 source: pResult.source,
                 firstCardFocusNode: index == 0 ? _firstResultFocusNode : null,
@@ -834,6 +871,15 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
               color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
           ),
+          if (GeminiConfig.isConfigured &&
+              !GeminiDiscoveryService.hasExplicitPrefix(query)) ...[
+            const SizedBox(height: 12),
+            FilledButton.tonalIcon(
+              onPressed: () => _submitSearch('? $query'),
+              icon: const Icon(Icons.auto_awesome_rounded, size: 18),
+              label: const Text('Ask Gemini AI'),
+            ),
+          ],
           const SizedBox(height: 16),
           Image.asset(
             'assets/images/no_results.png',

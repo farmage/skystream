@@ -48,7 +48,9 @@ import 'core/providers/locale_provider.dart';
 import 'core/network/clearance/clearance.dart';
 import 'core/network/clearance/clearance_bridge.dart';
 import 'core/network/clearance/clearance_images.dart';
+import 'core/config/gemini_config.dart';
 import 'core/config/tmdb_config.dart';
+import 'features/search/presentation/search_provider.dart';
 import 'core/providers/device_info_provider.dart';
 import 'shared/focus/app_focus.dart';
 import 'shared/widgets/loading_indicator.dart';
@@ -163,6 +165,24 @@ class _AppRootState extends State<AppRoot> {
           }),
       ]);
 
+      // Mirror persisted API keys before the first frame so TMDB, Gemini AI,
+      // and Android's native SkySearchProvider all see the effective keys.
+      final savedTmdbKey = _storageService.getString('tmdb_api_key');
+      if (savedTmdbKey != null && savedTmdbKey.trim().isNotEmpty) {
+        TmdbConfig.setUserApiKey(savedTmdbKey);
+      }
+      final savedGeminiKey = _storageService.getString('gemini_api_key');
+      if (savedGeminiKey != null && savedGeminiKey.trim().isNotEmpty) {
+        GeminiConfig.setUserApiKey(savedGeminiKey);
+      }
+      if (Platform.isAndroid && TmdbConfig.apiKey.isNotEmpty) {
+        unawaited(
+          const MethodChannel(
+            'dev.akash.skystream/native_config',
+          ).invokeMethod<void>('setTmdbApiKey', {'key': TmdbConfig.apiKey}).catchError((Object _) {}),
+        );
+      }
+
       // The developer option's QoE switch, kept across launches.
       QoeLog.writeToAppLog = _storageService.getDevQoeLog();
 
@@ -233,6 +253,10 @@ class MyApp extends ConsumerStatefulWidget {
 }
 
 class _MyAppState extends ConsumerState<MyApp> {
+  static const MethodChannel _deepLinkChannel = MethodChannel(
+    'dev.akash.skystream/deep_link',
+  );
+
   StreamSubscription<ExtensionUpdateReport>? _cloudStreamNews;
   StreamSubscription<ExtensionNotice>? _cloudStreamNotices;
   StreamSubscription<WaitingScreen>? _cloudStreamWaiting;
@@ -263,9 +287,54 @@ class _MyAppState extends ConsumerState<MyApp> {
       _cloudStreamWaiting = ref.read(cloudStreamRepositoryProvider.notifier).watchWaitingScreens().listen((screen) {
         if (mounted) unawaited(_showWaitingScreen(screen));
       });
+      if (Platform.isAndroid) {
+        _initAndroidDeepLinks();
+      }
       _checkAppUpdates();
       unawaited(_checkExtensionsUpdates());
     });
+  }
+
+  void _initAndroidDeepLinks() {
+    _deepLinkChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onDeepLink' && call.arguments is Map) {
+        _handleAndroidDeepLink(Map<String, dynamic>.from(call.arguments as Map));
+      }
+    });
+    unawaited(
+      _deepLinkChannel
+          .invokeMethod<dynamic>('getInitialLink')
+          .then((result) {
+            if (mounted && result is Map) {
+              _handleAndroidDeepLink(Map<String, dynamic>.from(result));
+            }
+          })
+          .catchError((Object _) {}),
+    );
+  }
+
+  void _handleAndroidDeepLink(Map<String, dynamic> link) {
+    final router = ref.read(appRouterProvider);
+    final type = link['type'] as String?;
+    if (type == 'tmdb') {
+      final movieId = (link['movieId'] as num?)?.toInt();
+      final mediaType = (link['mediaType'] as String?) == 'tv' ? 'tv' : 'movie';
+      if (movieId != null && movieId > 0) {
+        final location = TmdbDetailsRoute(
+          movieId: movieId,
+          mediaType: mediaType,
+          source: 'tv_watch_action',
+        ).location;
+        router.push<void>(location);
+      }
+    } else if (type == 'search') {
+      final query = (link['query'] as String? ?? '').trim();
+      if (query.isNotEmpty) {
+        ref.read(searchFilterProvider.notifier).set(SearchFilter.content);
+        ref.read(searchQueryProvider.notifier).set(query);
+        router.go('/search');
+      }
+    }
   }
 
   @override

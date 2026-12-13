@@ -22,6 +22,9 @@ class SearchResultSection extends ConsumerStatefulWidget {
   final String providerName;
   final String providerId;
   final List<MultimediaItem> results;
+  final String? subtitle;
+  final String? actionLabel;
+  final VoidCallback? onAction;
   final FocusNode? firstCardFocusNode;
 
   /// The system the section comes from, which its tag names.
@@ -36,6 +39,9 @@ class SearchResultSection extends ConsumerStatefulWidget {
     required this.providerName,
     required this.providerId,
     required this.results,
+    this.subtitle,
+    this.actionLabel,
+    this.onAction,
     this.firstCardFocusNode,
     SearchSourceKind? kind,
     this.source,
@@ -110,9 +116,28 @@ class _SearchResultSectionState extends ConsumerState<SearchResultSection> {
                         borderRadius: BorderRadius.circular(2),
                       ),
                     ),
+                    if (widget.subtitle != null &&
+                        widget.subtitle!.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        widget.subtitle!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: isLarge ? 14 : 13,
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
+              if (widget.onAction != null && widget.actionLabel != null)
+                TextButton.icon(
+                  onPressed: widget.onAction,
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: Text(widget.actionLabel!),
+                ),
             ],
           ),
         ),

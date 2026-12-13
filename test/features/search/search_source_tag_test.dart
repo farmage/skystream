@@ -12,6 +12,7 @@ void main() {
       (SearchSourceKind.cloudstream, 'CloudStream'),
       (SearchSourceKind.stremio, 'Stremio'),
       (SearchSourceKind.nuvio, 'Nuvio'),
+      (SearchSourceKind.gemini, 'Gemini AI'),
     ]) {
       await tester.pumpWidget(
         MaterialApp(

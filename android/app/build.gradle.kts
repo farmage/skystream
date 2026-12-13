@@ -1,3 +1,4 @@
+import java.util.Base64
 import java.util.Properties
 import java.io.FileInputStream
 
@@ -21,6 +22,33 @@ android {
         isCoreLibraryDesugaringEnabled = true
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
+    // Extract TMDB_API_KEY passed via Flutter `--dart-define=TMDB_API_KEY=...`
+    // so native Android TV components (SkySearchProvider) can query TMDB even
+    // when cold-started before Flutter/Dart boots.
+    val dartDefinesTmdbKey: String = run {
+        val raw = project.findProperty("dart-defines") as? String ?: ""
+        var found = ""
+        if (raw.isNotBlank()) {
+            for (encoded in raw.split(",")) {
+                try {
+                    val decoded = String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
+                    if (decoded.startsWith("TMDB_API_KEY=")) {
+                        found = decoded.substringAfter("TMDB_API_KEY=").trim()
+                        break
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+        if (found.isEmpty()) {
+            found = (project.findProperty("TMDB_API_KEY") as? String)?.trim() ?: ""
+        }
+        found.replace("\\", "\\\\").replace("\"", "\\\"")
+    }
+
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
         applicationId = "dev.akash.skystream"
@@ -30,6 +58,7 @@ android {
         targetSdk = rootProject.extra["projectTargetSdk"] as Int
         versionCode = flutter.versionCode
         versionName = flutter.versionName
+        buildConfigField("String", "TMDB_API_KEY", "\"$dartDefinesTmdbKey\"")
     }
 
     val keystoreProperties = Properties()

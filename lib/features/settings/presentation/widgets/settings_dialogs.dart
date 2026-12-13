@@ -10,6 +10,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../../../shared/widgets/custom_widgets.dart';
 import '../../../../core/services/external_player_service.dart';
 import '../../../../core/cloudstream/cloudstream_engine.dart';
+import '../../../../core/config/gemini_config.dart';
 import '../../../../core/config/tmdb_config.dart';
 import '../../../../core/network/dio_client_provider.dart';
 import '../../../../core/network/doh_service.dart';
@@ -2930,6 +2931,184 @@ class _TmdbApiKeyDialogState extends ConsumerState<_TmdbApiKeyDialog> {
                     Flexible(
                       child: Text(
                         'Get a free key from themoviedb.org',
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.primary,
+                          decoration: TextDecoration.underline,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (_isChecking) ...[
+              const SizedBox(height: 16),
+              const Row(
+                children: [
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  SizedBox(width: 10),
+                  Text('Verifying key...'),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _isChecking ? null : () => Navigator.pop<void>(context),
+          child: Text(l10n.cancel),
+        ),
+        TextButton(
+          onPressed: _isChecking ? null : _save,
+          child: Text(l10n.save),
+        ),
+      ],
+    );
+  }
+}
+
+
+/// Lets the user paste their own Gemini Developer API key for AI discovery
+/// search inside SkyStream. Validates against the live API before saving.
+void showGeminiApiKeyDialog(BuildContext context, WidgetRef ref) {
+  showDialog<void>(
+    context: context,
+    builder: (_) => const _GeminiApiKeyDialog(),
+  );
+}
+
+class _GeminiApiKeyDialog extends ConsumerStatefulWidget {
+  const _GeminiApiKeyDialog();
+
+  @override
+  ConsumerState<_GeminiApiKeyDialog> createState() =>
+      _GeminiApiKeyDialogState();
+}
+
+class _GeminiApiKeyDialogState extends ConsumerState<_GeminiApiKeyDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: ref.read(generalSettingsProvider).geminiApiKey,
+  );
+  var _isChecking = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  static String _normalizedKey(String raw) =>
+      raw.replaceAll(RegExp(r'[\s\u200B-\u200D\u2060\uFEFF]'), '');
+
+  Future<void> _save() async {
+    final key = _normalizedKey(_controller.text);
+
+    if (key.isEmpty) {
+      await ref.read(generalSettingsProvider.notifier).setGeminiApiKey('');
+      if (mounted) Navigator.pop<void>(context);
+      return;
+    }
+
+    setState(() {
+      _isChecking = true;
+      _errorText = null;
+    });
+
+    String? problem;
+    try {
+      final dio = ref.read(dioClientProvider);
+      final res = await dio.get<Object?>(
+        '${GeminiConfig.baseUrl}/models',
+        queryParameters: {'key': key},
+        options: Options(
+          validateStatus: (s) => s != null && s < 500,
+          receiveTimeout: const Duration(seconds: 15),
+        ),
+      );
+      final body = res.data;
+      if (res.statusCode == 200 && body is Map && body['models'] is List) {
+        problem = null;
+      } else if (res.statusCode == 400 ||
+          res.statusCode == 401 ||
+          res.statusCode == 403) {
+        problem =
+            'Gemini API rejected this key. Check that you copied a valid '
+            'Google AI Studio / Gemini Developer API key.';
+      } else {
+        problem =
+            'Could not verify the key right now (HTTP ${res.statusCode}). '
+            'Try again in a moment.';
+      }
+    } catch (_) {
+      problem =
+          "Couldn't reach generativelanguage.googleapis.com to check the key.";
+    }
+
+    if (!mounted) return;
+
+    if (problem != null) {
+      setState(() {
+        _isChecking = false;
+        _errorText = problem;
+      });
+      return;
+    }
+
+    await ref.read(generalSettingsProvider.notifier).setGeminiApiKey(key);
+    if (mounted) Navigator.pop<void>(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l10n = AppLocalizations.of(context)!;
+
+    return AlertDialog(
+      surfaceTintColor: Colors.transparent,
+      title: const Text('Gemini API key'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Enables natural-language AI movie and TV discovery in Search '
+              '(e.g. "recommend christmas movies" or "? sci-fi like Interstellar").',
+            ),
+            const SizedBox(height: 12),
+            CustomTextField(
+              controller: _controller,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: 'Gemini Developer API key',
+                hintText: 'Paste key from Google AI Studio',
+                errorText: _errorText,
+                errorMaxLines: 4,
+                prefixIcon: const Icon(Icons.auto_awesome_rounded, size: 20),
+              ),
+              keyboardType: TextInputType.text,
+            ),
+            const SizedBox(height: 12),
+            InkWell(
+              onTap: () => launchUrl(
+                Uri.parse('https://aistudio.google.com/apikey'),
+                mode: LaunchMode.externalApplication,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.open_in_new_rounded, size: 16),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        'Get a key from Google AI Studio',
                         style: TextStyle(
                           color: Theme.of(context).colorScheme.primary,
                           decoration: TextDecoration.underline,

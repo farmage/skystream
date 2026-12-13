@@ -1,5 +1,9 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 
+import '../../../core/config/gemini_config.dart';
 import '../../../core/config/tmdb_config.dart';
 import '../../../core/storage/settings_repository.dart';
 
@@ -19,6 +23,10 @@ class GeneralSettings {
   /// `--dart-define=TMDB_API_KEY` value" (which may itself be empty).
   final String tmdbApiKey;
 
+  /// User-supplied Gemini Developer API key. Empty means "fall back to the
+  /// build-time `--dart-define=GEMINI_API_KEY` value".
+  final String geminiApiKey;
+
   const GeneralSettings({
     this.watchHistoryEnabled = true,
     this.defaultHomeScreen = '/home',
@@ -29,6 +37,7 @@ class GeneralSettings {
     this.downloadConcurrency = 3,
     this.downloadChunks = 1,
     this.tmdbApiKey = '',
+    this.geminiApiKey = '',
   });
 
   GeneralSettings copyWith({
@@ -41,6 +50,7 @@ class GeneralSettings {
     int? downloadConcurrency,
     int? downloadChunks,
     String? tmdbApiKey,
+    String? geminiApiKey,
   }) {
     return GeneralSettings(
       watchHistoryEnabled: watchHistoryEnabled ?? this.watchHistoryEnabled,
@@ -52,6 +62,7 @@ class GeneralSettings {
       downloadConcurrency: downloadConcurrency ?? this.downloadConcurrency,
       downloadChunks: downloadChunks ?? this.downloadChunks,
       tmdbApiKey: tmdbApiKey ?? this.tmdbApiKey,
+      geminiApiKey: geminiApiKey ?? this.geminiApiKey,
     );
   }
 }
@@ -71,6 +82,7 @@ class GeneralSettingsNotifier extends _$GeneralSettingsNotifier {
       downloadConcurrency: repository.getDownloadConcurrency(),
       downloadChunks: repository.getDownloadChunks(),
       tmdbApiKey: repository.getTmdbApiKey(),
+      geminiApiKey: repository.getGeminiApiKey(),
     );
   }
 
@@ -119,12 +131,33 @@ class GeneralSettingsNotifier extends _$GeneralSettingsNotifier {
   /// Persists a user-supplied TMDB key and mirrors it into [TmdbConfig] so
   /// in-flight screens pick it up without an app restart. Passing an empty
   /// string clears the override and reverts to the build-time key.
+  static const MethodChannel _nativeConfigChannel = MethodChannel(
+    'dev.akash.skystream/native_config',
+  );
+
   Future<void> setTmdbApiKey(String value) async {
     final trimmed = value.trim();
     final repository = ref.read(settingsRepositoryProvider);
     await repository.setTmdbApiKey(trimmed);
     TmdbConfig.setUserApiKey(trimmed);
+    if (Platform.isAndroid) {
+      try {
+        await _nativeConfigChannel.invokeMethod<void>('setTmdbApiKey', {
+          'key': TmdbConfig.apiKey,
+        });
+      } catch (_) {}
+    }
     state = state.copyWith(tmdbApiKey: trimmed);
+  }
+
+  /// Persists a user-supplied Gemini Developer API key and mirrors it into
+  /// [GeminiConfig] so AI search picks it up immediately without a restart.
+  Future<void> setGeminiApiKey(String value) async {
+    final trimmed = value.trim();
+    final repository = ref.read(settingsRepositoryProvider);
+    await repository.setGeminiApiKey(trimmed);
+    GeminiConfig.setUserApiKey(trimmed);
+    state = state.copyWith(geminiApiKey: trimmed);
   }
 
   Future<void> setDownloadChunks(int value) async {

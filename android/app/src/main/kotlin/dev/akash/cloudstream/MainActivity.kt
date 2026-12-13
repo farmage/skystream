@@ -39,6 +39,10 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     private val PLAYER_CHANNEL = "dev.akash.skystream/external_player"
     private val TEXT_INPUT_CHANNEL = "dev.akash.skystream/text_input"
     private val MEMORY_CHANNEL = "dev.akash.skystream/device_memory"
+    private val DEEP_LINK_CHANNEL = "dev.akash.skystream/deep_link"
+    private val NATIVE_CONFIG_CHANNEL = "dev.akash.skystream/native_config"
+
+    private var pendingDeepLink: Map<String, Any>? = null
 
     private var isPlaying = false
 
@@ -62,6 +66,35 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
                 "needed" -> result.success(textEditing.needed())
                 "editing" -> {
                     textEditing.editing(call.arguments == true)
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // Deep links from Google TV Watch Actions (skystream://tmdb/movie/{id})
+        // and global ACTION_SEARCH intents.
+        MethodChannel(messenger, DEEP_LINK_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getInitialLink" -> {
+                    val link = pendingDeepLink
+                    pendingDeepLink = null
+                    result.success(link)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // Mirrors Dart-configured keys into Android SharedPreferences so
+        // SkySearchProvider can use user-supplied TMDB keys even on cold starts.
+        MethodChannel(messenger, NATIVE_CONFIG_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "setTmdbApiKey" -> {
+                    val key = call.argument<String>("key")?.trim().orEmpty()
+                    getSharedPreferences(SkySearchProvider.PREFS_NAME, MODE_PRIVATE)
+                        .edit()
+                        .putString(SkySearchProvider.KEY_TMDB_API_KEY, key)
+                        .apply()
                     result.success(null)
                 }
                 else -> result.notImplemented()
@@ -284,6 +317,7 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         switchLaunchThemeForNormalTheme()
         super.onCreate(savedInstanceState)
+        extractDeepLink(intent)?.let { pendingDeepLink = it }
         setContentView(FrameLayout(this).apply { id = FRAGMENT_CONTAINER_ID })
         flutterFragment = supportFragmentManager.findFragmentByTag(TAG_FLUTTER_FRAGMENT) as FlutterFragment?
             ?: FlutterFragment.withNewEngine()
@@ -421,7 +455,47 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         flutterFragment?.onNewIntent(intent)
+        val link = extractDeepLink(intent)
+        if (link != null) {
+            val messenger = flutterEngine?.dartExecutor?.binaryMessenger
+            if (messenger != null) {
+                MethodChannel(messenger, DEEP_LINK_CHANNEL).invokeMethod("onDeepLink", link)
+            } else {
+                pendingDeepLink = link
+            }
+        }
+    }
+
+    private fun extractDeepLink(intent: Intent?): Map<String, Any>? {
+        if (intent == null) return null
+        val action = intent.action
+        val data = intent.data
+        if (action == Intent.ACTION_VIEW && data != null && data.scheme == "skystream" && data.host == "tmdb") {
+            val segments = data.pathSegments
+            if (segments.size >= 2) {
+                val mediaType = if (segments[0] == "tv") "tv" else "movie"
+                val movieId = segments[1].toIntOrNull()
+                if (movieId != null && movieId > 0) {
+                    return mapOf(
+                        "type" to "tmdb",
+                        "mediaType" to mediaType,
+                        "movieId" to movieId,
+                    )
+                }
+            }
+        }
+        if (action == Intent.ACTION_SEARCH) {
+            val query = intent.getStringExtra(android.app.SearchManager.QUERY)?.trim()
+            if (!query.isNullOrEmpty()) {
+                return mapOf(
+                    "type" to "search",
+                    "query" to query,
+                )
+            }
+        }
+        return null
     }
 
     override fun onUserLeaveHint() {

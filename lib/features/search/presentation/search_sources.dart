@@ -11,6 +11,7 @@ import '../../../core/addons/models/addon_meta.dart';
 import '../../../core/domain/entity/multimedia_item.dart';
 import '../../../core/extensions/base_provider.dart';
 import '../../../core/router/app_router.dart';
+import '../../../core/services/gemini_discovery_service.dart';
 import '../../../core/services/tmdb_service.dart';
 import '../../../l10n/generated/app_localizations.dart';
 import '../../addons/presentation/addon_providers.dart';
@@ -18,7 +19,7 @@ import '../../details/presentation/widgets/episode_picker_sheet.dart';
 import '../../sources/presentation/plugin_sources_sheet.dart';
 
 /// The system a search section comes from, which its tag names.
-enum SearchSourceKind { skystream, cloudstream, stremio, nuvio }
+enum SearchSourceKind { skystream, cloudstream, stremio, nuvio, gemini }
 
 /// A searcher whose results open in its own system's pages, not SkyStream's
 /// details page.
@@ -37,6 +38,7 @@ List<SkyStreamProvider> searchSources({
   required AddonClient client,
   required bool nuvioActive,
   required TmdbService tmdb,
+  GeminiDiscoveryService? gemini,
 }) {
   final stremio = [
     for (final addon in addons)
@@ -44,6 +46,7 @@ List<SkyStreamProvider> searchSources({
         StremioSearcher(addon, client),
   ];
   return [
+    if (gemini != null) GeminiSearcher(gemini),
     ...stremio,
     if (stremio.isEmpty &&
         AddonStreamService.streamProvidersOf(addons).isNotEmpty)
@@ -248,6 +251,87 @@ class NuvioSearcher extends SkyStreamProvider implements SearchSource {
       seasons: seasons,
       target: item,
     );
+  }
+
+  @override
+  Future<Map<String, List<MultimediaItem>>> getHome() =>
+      throw UnsupportedError('A search source has no home');
+
+  @override
+  Future<MultimediaItem> getDetails(String url) =>
+      throw UnsupportedError('A search source opens its own page');
+
+  @override
+  Future<List<StreamResult>> loadStreams(String url) =>
+      throw UnsupportedError('A search source opens its own page');
+}
+
+
+/// Gemini Developer API natural-language discovery searcher.
+///
+/// Activates for conversational / recommendation queries (e.g.
+/// "какие рождественские фильмы посоветуешь?", "movies like Interstellar")
+/// or explicit `?` / `ai:` / `gemini:` prefixes, returning real TMDB items
+/// whose cards open directly on [TmdbDetailsRoute] with full plugin sources.
+class GeminiSearcher extends SkyStreamProvider implements SearchSource {
+  GeminiSearcher(this._service);
+
+  final GeminiDiscoveryService _service;
+  GeminiDiscoveryResult? _lastResult;
+
+  /// Underlying session-scoped discovery service holding conversation context.
+  GeminiDiscoveryService get service => _service;
+
+  /// Latest structured discovery result from [search], if any.
+  GeminiDiscoveryResult? get lastResult => _lastResult;
+
+  @override
+  SearchSourceKind get kind => SearchSourceKind.gemini;
+
+  @override
+  String get packageName => 'gemini_ai';
+
+  @override
+  String get name => 'Gemini AI';
+
+  @override
+  String get mainUrl => 'https://generativelanguage.googleapis.com';
+
+  @override
+  String get version => '';
+
+  @override
+  List<String> get languages => const [];
+
+  @override
+  Set<ProviderType> get supportedTypes => const {
+    ProviderType.movie,
+    ProviderType.series,
+  };
+
+  @override
+  Future<List<MultimediaItem>> search(
+    String query, {
+    CancelToken? cancelToken,
+  }) async {
+    final result = await _service.discover(query, cancelToken: cancelToken);
+    _lastResult = result;
+    return result.items;
+  }
+
+  @override
+  Future<void> open(BuildContext context, MultimediaItem item) async {
+    final tmdbId = item.tmdbId;
+    if (tmdbId == null) return;
+    final mediaType = item.contentType == MultimediaContentType.series
+        ? 'tv'
+        : 'movie';
+    await TmdbDetailsRoute(
+      movieId: tmdbId,
+      mediaType: mediaType,
+      placeholderPoster: item.posterUrl,
+      source: 'gemini_ai',
+    ).push<void>(context);
   }
 
   @override

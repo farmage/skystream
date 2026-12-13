@@ -29,6 +29,12 @@ class SearchSourceTag extends StatelessWidget {
         cs.primaryContainer,
         cs.onPrimaryContainer,
       ),
+      SearchSourceKind.gemini => (
+        Icons.auto_awesome_rounded,
+        'Gemini AI',
+        cs.tertiaryContainer,
+        cs.onTertiaryContainer,
+      ),
       _ => (
         Icons.extension_rounded,
         l10n.searchTagSkyStream,

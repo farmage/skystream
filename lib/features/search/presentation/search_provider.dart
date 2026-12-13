@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io' as io;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:riverpod_annotation/riverpod_annotation.dart';
 import 'package:dio/dio.dart';
 
@@ -13,7 +14,9 @@ import '../../../../core/extensions/base_provider.dart';
 import '../../../../core/domain/entity/multimedia_item.dart';
 import '../../../../core/network/clearance/clearance.dart';
 import '../../../../core/network/clearance/site_checks.dart';
+import '../../../../core/config/gemini_config.dart';
 import '../../../../core/nuvio/data/nuvio_repository.dart';
+import '../../../../core/services/gemini_discovery_service.dart';
 import '../../explore/data/explore_tmdb_provider.dart';
 import '../domain/search_fold.dart';
 import 'search_sources.dart';
@@ -26,6 +29,7 @@ class ProviderSearchResult {
   final String providerId;
   final String providerName;
   final List<MultimediaItem> results;
+  final String? subtitle;
   final String? error;
 
   /// The system the section comes from, which its tag names.
@@ -39,6 +43,7 @@ class ProviderSearchResult {
     required this.providerId,
     required this.providerName,
     required this.results,
+    this.subtitle,
     this.error,
     SearchSourceKind? kind,
     this.source,
@@ -319,15 +324,21 @@ Stream<SearchAggregateState> searchAllProviders(
   final searchers = filter == SearchFilter.content
       ? others
       : const <SkyStreamProvider>[];
-  final providers = [
-    ...allProviders.where((p) {
-      final isLiveOnly =
-          p.supportedTypes.isNotEmpty &&
-          p.supportedTypes.every((t) => t == ProviderType.livestream);
-      return filter == SearchFilter.live ? isLiveOnly : !isLiveOnly;
-    }),
-    ...searchers,
-  ];
+  final explicitAiOnly =
+      filter == SearchFilter.content &&
+      GeminiDiscoveryService.hasExplicitPrefix(query) &&
+      searchers.any((p) => p is GeminiSearcher);
+  final providers = explicitAiOnly
+      ? searchers.whereType<GeminiSearcher>().toList()
+      : [
+          ...allProviders.where((p) {
+            final isLiveOnly =
+                p.supportedTypes.isNotEmpty &&
+                p.supportedTypes.every((t) => t == ProviderType.livestream);
+            return filter == SearchFilter.live ? isLiveOnly : !isLiveOnly;
+          }),
+          ...searchers,
+        ];
   debugPrint(
     '[SEARCH DBG] searchAllProviders called: query="$query", providers=${providers.length}, cancelled=${isCancelled()}',
   );
@@ -587,14 +598,23 @@ Stream<SearchAggregateState> searchAllProviders(
             // A search again replaces what the extension found before.
             results.removeWhere((r) => r.providerId == provider.packageName);
             empty.remove(provider.packageName);
-            results.add(
-              ProviderSearchResult(
-                providerId: provider.packageName,
-                providerName: provider.name,
-                results: filtered,
-                source: source,
-              ),
+            final geminiSummary = provider is GeminiSearcher
+                ? provider.lastResult?.summary
+                : null;
+            final entry = ProviderSearchResult(
+              providerId: provider.packageName,
+              providerName: provider.name,
+              results: filtered,
+              subtitle: (geminiSummary != null && geminiSummary.isNotEmpty)
+                  ? geminiSummary
+                  : null,
+              source: source,
             );
+            if (provider is GeminiSearcher) {
+              results.insert(0, entry);
+            } else {
+              results.add(entry);
+            }
             debugPrint(
               '[SEARCH DBG] ADDED ${provider.packageName} — total results sets=${results.length}',
             );
@@ -720,6 +740,12 @@ class SearchFilterNotifier extends _$SearchFilterNotifier {
   void set(SearchFilter filter) => state = filter;
 }
 
+/// Session-scoped Gemini discovery service that retains multi-turn
+/// conversation history in memory while the app is running.
+final geminiDiscoveryServiceProvider = Provider<GeminiDiscoveryService>((ref) {
+  return GeminiDiscoveryService(tmdb: ref.read(tmdbServiceProvider));
+});
+
 @Riverpod(keepAlive: true)
 Stream<SearchAggregateState> searchResults(Ref ref) {
   final query = ref.watch(searchQueryProvider);
@@ -749,6 +775,9 @@ Stream<SearchAggregateState> searchResults(Ref ref) {
                 .activeScrapers
                 .isNotEmpty,
             tmdb: ref.read(tmdbServiceProvider),
+            gemini: GeminiConfig.isConfigured
+                ? ref.read(geminiDiscoveryServiceProvider)
+                : null,
           )
         : const [],
   );

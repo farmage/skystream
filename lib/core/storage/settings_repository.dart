@@ -71,6 +71,15 @@ class SettingsRepository {
 
   String getTmdbApiKey() => _storageService.getString(kTmdbApiKey) ?? '';
 
+  /// User-supplied Gemini Developer API key. Empty string means "not set" —
+  /// callers fall back to the compile-time `--dart-define=GEMINI_API_KEY`.
+  static const String kGeminiApiKey = 'gemini_api_key';
+
+  Future<void> setGeminiApiKey(String value) =>
+      _storageService.setString(kGeminiApiKey, value.isEmpty ? null : value);
+
+  String getGeminiApiKey() => _storageService.getString(kGeminiApiKey) ?? '';
+
   Future<void> setTitlePosition(String position) async {
     await _storageService.setTitlePosition(position);
   }

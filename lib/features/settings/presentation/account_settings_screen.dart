@@ -16,6 +16,7 @@ import 'general_settings_provider.dart';
 import '../../../core/network/doh_service.dart';
 
 import '../../../core/logger/app_logger.dart';
+import '../../../core/config/gemini_config.dart';
 import '../../../core/config/tmdb_config.dart';
 import '../../tracking/presentation/tracking_auth_provider.dart';
 import '../../tracking/data/simkl_service.dart';
@@ -509,6 +510,16 @@ class _AccountSettingsScreenState extends ConsumerState<AccountSettingsScreen> {
                               ? 'Using built-in key'
                               : 'Not set — Stream and Explore need this'),
                     onTap: () => showTmdbApiKeyDialog(context, ref),
+                  ),
+                  SettingsTile(
+                    icon: Icons.auto_awesome_rounded,
+                    title: 'Gemini API key',
+                    subtitle: generalSettings.geminiApiKey.isNotEmpty
+                        ? 'Custom key saved'
+                        : (GeminiConfig.buildTimeApiKey.isNotEmpty
+                              ? 'Using built-in key'
+                              : 'Optional — enables AI discovery in Search'),
+                    onTap: () => showGeminiApiKeyDialog(context, ref),
                   ),
                   SettingsTile(
                     icon: Icons.fast_forward_rounded,
