@@ -1,0 +1,373 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:skystream/core/discovery/domain/domain.dart';
+
+void main() {
+  group('Discovery enums', () {
+    test('SearchIntent supports all seven canonical intents and rejects unknown values', () {
+      expect(SearchIntent.values.length, 7);
+      for (final intent in SearchIntent.values) {
+        expect(SearchIntent.parse(intent.wireValue), intent);
+        expect(SearchIntent.tryParse(intent.wireValue.toUpperCase()), intent);
+      }
+
+      // Unknown intent must never silently fall back to recommendation.
+      expect(SearchIntent.tryParse('magic_intent'), isNull);
+      expect(SearchIntent.tryParse(''), isNull);
+      expect(SearchIntent.tryParse(null), isNull);
+      expect(() => SearchIntent.parse('unknown_intent'), throwsFormatException);
+    });
+
+    test('MediaTarget, PersonRole, FilterCombination, EntityResolutionStatus, SessionOperation parse strictly', () {
+      for (final v in MediaTarget.values) {
+        expect(MediaTarget.parse(v.wireValue), v);
+      }
+      for (final v in PersonRole.values) {
+        expect(PersonRole.parse(v.wireValue), v);
+      }
+      for (final v in FilterCombination.values) {
+        expect(FilterCombination.parse(v.wireValue), v);
+      }
+      for (final v in EntityResolutionStatus.values) {
+        expect(EntityResolutionStatus.parse(v.wireValue), v);
+      }
+      for (final v in SessionOperation.values) {
+        expect(SessionOperation.parse(v.wireValue), v);
+      }
+
+      expect(() => MediaTarget.parse('podcast'), throwsFormatException);
+      expect(() => PersonRole.parse('producer'), throwsFormatException);
+      expect(() => FilterCombination.parse('xor'), throwsFormatException);
+      expect(
+        () => EntityResolutionStatus.parse('maybe'),
+        throwsFormatException,
+      );
+      expect(() => SessionOperation.parse('merge'), throwsFormatException);
+    });
+  });
+
+  group('DiscoveryLocale', () {
+    test('round-trips JSON and separates ui, query, metadata, original language, and region', () {
+      const locale = DiscoveryLocale(
+        uiLocale: 'en-US',
+        queryLanguage: 'es',
+        metadataLanguage: 'es-ES',
+        originalLanguage: 'ko',
+        region: 'ES',
+      );
+
+      final json = locale.toJson();
+      expect(json, {
+        'ui_locale': 'en-US',
+        'query_language': 'es',
+        'metadata_language': 'es-ES',
+        'original_language': 'ko',
+        'region': 'ES',
+      });
+      expect(DiscoveryLocale.fromJson(json), locale);
+    });
+
+    test('normalizes blank optional fields to null and rejects missing required fields', () {
+      final parsed = DiscoveryLocale.fromJson(const {
+        'ui_locale': ' es-ES ',
+        'query_language': 'ru',
+        'metadata_language': 'es-ES',
+        'original_language': '   ',
+        'region': null,
+      });
+
+      expect(parsed.uiLocale, 'es-ES');
+      expect(parsed.queryLanguage, 'ru');
+      expect(parsed.originalLanguage, isNull);
+      expect(parsed.region, isNull);
+
+      expect(
+        () => DiscoveryLocale.fromJson(const {
+          'ui_locale': '',
+          'query_language': 'en',
+          'metadata_language': 'en-US',
+        }),
+        throwsFormatException,
+      );
+    });
+  });
+
+  group('MediaSearchPlan serialization and validation', () {
+    test('round-trips full structured plan JSON', () {
+      final raw = <String, dynamic>{
+        'schema_version': 1,
+        'intent': 'filter_search',
+        'target': 'movie',
+        'session_operation': 'new',
+        'entity': {
+          'title': null,
+          'person_name': 'Christopher Nolan',
+          'person_role': 'director',
+          'franchise_name': null,
+          'collection_query': null,
+        },
+        'filters': {
+          'genre_concepts': ['science_fiction', 'thriller'],
+          'genre_mode': 'all',
+          'year_from': 2010,
+          'year_to': 2024,
+          'minimum_rating': 7.5,
+          'minimum_vote_count': 250,
+          'original_language': 'en',
+          'region': 'US',
+          'sort_preference': 'vote_average.desc',
+        },
+        'recommendation': {
+          'seed_entities': [
+            {
+              'title': 'Interstellar',
+              'original_title': 'Interstellar',
+              'year': 2014,
+              'target': 'movie',
+            },
+          ],
+          'mood_concepts': ['cerebral'],
+          'keyword_concepts': ['space_travel'],
+        },
+        'excluded_ids': [157336, 27205],
+        'needs_clarification': false,
+        'clarification_reason': null,
+      };
+
+      final plan = MediaSearchPlan.fromJson(raw);
+      expect(plan.schemaVersion, 1);
+      expect(plan.intent, SearchIntent.filterSearch);
+      expect(plan.target, MediaTarget.movie);
+      expect(plan.entity.personName, 'Christopher Nolan');
+      expect(plan.entity.personRole, PersonRole.director);
+      expect(plan.filters.genreConcepts, ['science_fiction', 'thriller']);
+      expect(plan.filters.genreMode, FilterCombination.all);
+      expect(plan.recommendation.seedEntities.single.year, 2014);
+      expect(plan.validate().isValid, isTrue);
+      expect(plan.blocksExecution, isFalse);
+
+      final reserialized = plan.toJson();
+      expect(MediaSearchPlan.fromJson(reserialized), plan);
+    });
+
+    test('requires schema_version and rejects unknown intent or invalid schema version', () {
+      expect(
+        () => MediaSearchPlan.fromJson(const {
+          'intent': 'title_search',
+          'target': 'movie',
+        }),
+        throwsFormatException,
+      );
+
+      expect(
+        () => MediaSearchPlan.fromJson(const {
+          'schema_version': 1,
+          'intent': 'invented_intent',
+          'target': 'movie',
+        }),
+        throwsFormatException,
+      );
+
+      const futureVersion = MediaSearchPlan(
+        schemaVersion: 2,
+        intent: SearchIntent.titleSearch,
+        target: MediaTarget.movie,
+      );
+      final validation = futureVersion.validate();
+      expect(validation.isValid, isFalse);
+      expect(validation.errors.single, contains('schema_version'));
+    });
+
+    test('validates year range, rating bounds, vote count, concept caps, and clarification gate', () {
+      final invalid = MediaSearchPlan(
+        intent: SearchIntent.recommendation,
+        target: MediaTarget.both,
+        filters: PlanFilters(
+          genreConcepts: List.generate(9, (i) => 'g$i'),
+          yearFrom: 2025,
+          yearTo: 2020,
+          minimumRating: 10.5,
+          minimumVoteCount: -5,
+        ),
+        recommendation: PlanRecommendation(
+          seedEntities: List.generate(
+            6,
+            (i) => SeedEntity(title: 'Seed $i', target: MediaTarget.movie),
+          ),
+          moodConcepts: List.generate(9, (i) => 'm$i'),
+          keywordConcepts: List.generate(11, (i) => 'k$i'),
+        ),
+        excludedIds: const [10, 0, -3],
+        needsClarification: true,
+        clarificationReason: 'Multiple franchises match query',
+      );
+
+      final result = invalid.validate();
+      expect(result.isValid, isFalse);
+      expect(result.errors.length, 8);
+      expect(invalid.blocksExecution, isTrue);
+    });
+  });
+
+  group('Three-state PATCH semantics', () {
+    const basePlan = MediaSearchPlan(
+      intent: SearchIntent.filterSearch,
+      target: MediaTarget.movie,
+      entity: PlanEntity(personName: 'Tom Hardy', personRole: PersonRole.actor),
+      filters: PlanFilters(
+        genreConcepts: ['science_fiction', 'action'],
+        genreMode: FilterCombination.all,
+        yearFrom: 2015,
+        yearTo: 2024,
+        minimumRating: 7.0,
+        minimumVoteCount: 100,
+        originalLanguage: 'en',
+      ),
+      recommendation: PlanRecommendation(
+        seedEntities: [
+          SeedEntity(
+            title: 'Mad Max: Fury Road',
+            year: 2015,
+            target: MediaTarget.movie,
+          ),
+        ],
+        moodConcepts: ['intense'],
+        keywordConcepts: ['dystopia'],
+      ),
+      excludedIds: [76341],
+    );
+
+    test('absent fields keep existing values, explicit null clears nullable fields', () {
+      final patch = MediaSearchPlanPatch.fromJson(const {
+        'session_operation': 'patch',
+        'target': 'tv',
+        'entity': {'person_name': null},
+        'filters': {'year_from': null, 'minimum_rating': 8.0},
+      });
+
+      final updated = basePlan.applyPatch(patch);
+      // Changed fields
+      expect(updated.target, MediaTarget.tv);
+      expect(updated.entity.personName, isNull);
+      expect(updated.filters.yearFrom, isNull);
+      expect(updated.filters.minimumRating, 8.0);
+
+      // Omitted fields preserved verbatim
+      expect(updated.intent, SearchIntent.filterSearch);
+      expect(updated.entity.personRole, PersonRole.actor);
+      expect(updated.filters.genreConcepts, ['science_fiction', 'action']);
+      expect(updated.filters.yearTo, 2024);
+      expect(updated.filters.minimumVoteCount, 100);
+      expect(updated.filters.originalLanguage, 'en');
+      expect(updated.recommendation.seedEntities.length, 1);
+      expect(updated.recommendation.moodConcepts, ['intense']);
+      expect(updated.excludedIds, [76341]);
+    });
+
+    test('arrays: absent preserves, empty [] clears, non-empty replaces without merging', () {
+      final replaceAndClearPatch = MediaSearchPlanPatch.fromJson(const {
+        'filters': {
+          'genre_concepts': ['comedy'],
+          'genre_mode': 'any',
+        },
+        'recommendation': {
+          'mood_concepts': <String>[],
+          // keyword_concepts omitted -> preserved
+          // seed_entities omitted -> preserved
+        },
+      });
+
+      final updated = basePlan.applyPatch(replaceAndClearPatch);
+      // Non-empty replaces (not merged with science_fiction/action)
+      expect(updated.filters.genreConcepts, ['comedy']);
+      expect(updated.filters.genreMode, FilterCombination.any);
+      // Explicit empty array clears
+      expect(updated.recommendation.moodConcepts, isEmpty);
+      // Omitted arrays preserved
+      expect(updated.recommendation.keywordConcepts, ['dystopia']);
+      expect(updated.recommendation.seedEntities.length, 1);
+    });
+  });
+
+  group('DiscoverySessionState lifecycle', () {
+    const locale = DiscoveryLocale(
+      uiLocale: 'en-US',
+      queryLanguage: 'ru',
+      metadataLanguage: 'ru-RU',
+    );
+    const initialPlan = MediaSearchPlan(
+      intent: SearchIntent.recommendation,
+      target: MediaTarget.movie,
+      filters: PlanFilters(genreConcepts: ['science_fiction'], yearFrom: 2020),
+    );
+
+    test('handles NEW, PATCH, REPLACE, RESET and tracks shown/selected/excluded IDs', () {
+      var session = DiscoverySessionState.empty.startNew(
+        initialPlan,
+        locale: locale,
+      );
+      expect(session.hasActiveSession, isTrue);
+      expect(session.turnCount, 1);
+      expect(session.locale, locale);
+
+      session = session
+          .recordShownResults([101, 102, 101])
+          .recordSelectedResult(102)
+          .excludeResults([101]);
+      expect(session.previousResultIds, [101, 102]);
+      expect(session.selectedResultIds, [102]);
+      expect(session.excludedResultIds, [101]);
+
+      // PATCH updates active plan and preserves session history & exclusions
+      final patch = MediaSearchPlanPatch.fromJson(const {
+        'session_operation': 'patch',
+        'target': 'tv',
+        'filters': {'minimum_rating': 7.5},
+        'excluded_ids': [103],
+      });
+      session = session.applyPatch(patch);
+      expect(session.turnCount, 2);
+      expect(session.activePlan!.target, MediaTarget.tv);
+      expect(session.activePlan!.filters.genreConcepts, ['science_fiction']);
+      expect(session.activePlan!.filters.minimumRating, 7.5);
+      expect(session.previousResultIds, [101, 102]);
+      expect(session.excludedResultIds, [101, 103]);
+
+      // REPLACE swaps task within same session (keeps turnCount incrementing & exclusions)
+      const replacementPlan = MediaSearchPlan(
+        intent: SearchIntent.franchiseSearch,
+        target: MediaTarget.movie,
+        sessionOperation: SessionOperation.replace,
+        entity: PlanEntity(franchiseName: 'Die Hard'),
+      );
+      session = session.applyPlan(replacementPlan);
+      expect(session.turnCount, 3);
+      expect(session.activePlan!.intent, SearchIntent.franchiseSearch);
+      expect(session.activePlan!.filters.genreConcepts, isEmpty);
+      expect(session.excludedResultIds, [101, 103]);
+
+      // JSON round-trip of full session state
+      expect(DiscoverySessionState.fromJson(session.toJson()), session);
+
+      // NEW starts independent session and discards prior IDs
+      session = session.startNew(initialPlan);
+      expect(session.turnCount, 1);
+      expect(session.previousResultIds, isEmpty);
+      expect(session.selectedResultIds, isEmpty);
+      expect(session.excludedResultIds, isEmpty);
+
+      // RESET clears everything
+      session = session.reset();
+      expect(session, DiscoverySessionState.empty);
+      expect(session.hasActiveSession, isFalse);
+    });
+
+    test('applyPatch throws StateError when no active session exists', () {
+      expect(
+        () => DiscoverySessionState.empty.applyPatch(
+          const MediaSearchPlanPatch(),
+        ),
+        throwsStateError,
+      );
+    });
+  });
+}
