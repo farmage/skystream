@@ -49,8 +49,14 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     private val NATIVE_CONFIG_CHANNEL = "dev.akash.skystream/native_config"
     private val VOICE_CHANNEL = "dev.akash.skystream/voice"
 
+    private data class PendingVoiceResult(
+        val requestId: String,
+        val query: String,
+    )
+
     private var pendingDeepLink: Map<String, Any>? = null
-    private var pendingVoiceQuery: String? = null
+    private var pendingVoiceResult: PendingVoiceResult? = null
+    private var voiceChannelReady = false
     private var pendingVoiceLaunch = false
     private var isVoiceSearchActive = false
 
@@ -60,27 +66,38 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
         isVoiceSearchActive = false
         val messenger = flutterEngine?.dartExecutor?.binaryMessenger
         if (result.resultCode != Activity.RESULT_OK) {
-            messenger?.let {
-                MethodChannel(it, VOICE_CHANNEL).invokeMethod("onVoiceCancelled", null)
+            if (voiceChannelReady && messenger != null) {
+                MethodChannel(messenger, VOICE_CHANNEL).invokeMethod("onVoiceCancelled", null)
             }
             return@registerForActivityResult
         }
         val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
         val query = matches?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
         if (query != null) {
-            if (messenger != null) {
-                MethodChannel(messenger, VOICE_CHANNEL).invokeMethod(
-                    "onVoiceResult",
-                    mapOf("query" to query, "source" to "remote_voice"),
-                )
-            } else {
-                pendingVoiceQuery = query
+            pendingVoiceResult = PendingVoiceResult(
+                requestId = java.util.UUID.randomUUID().toString(),
+                query = query,
+            )
+            if (voiceChannelReady) {
+                deliverPendingVoiceResult()
             }
-        } else {
-            messenger?.let {
-                MethodChannel(it, VOICE_CHANNEL).invokeMethod("onVoiceCancelled", null)
-            }
+        } else if (voiceChannelReady && messenger != null) {
+            MethodChannel(messenger, VOICE_CHANNEL).invokeMethod("onVoiceCancelled", null)
         }
+    }
+
+    private fun deliverPendingVoiceResult() {
+        val pending = pendingVoiceResult ?: return
+        val messenger = flutterEngine?.dartExecutor?.binaryMessenger ?: return
+        if (!voiceChannelReady) return
+        MethodChannel(messenger, VOICE_CHANNEL).invokeMethod(
+            "onVoiceResult",
+            mapOf(
+                "requestId" to pending.requestId,
+                "query" to pending.query,
+                "source" to "remote_voice",
+            ),
+        )
     }
 
     private var isPlaying = false
@@ -132,10 +149,17 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
                     val prompt = call.argument<String>("prompt")
                     result.success(startVoiceSearch(prompt))
                 }
-                "getPendingVoiceQuery" -> {
-                    val q = pendingVoiceQuery
-                    pendingVoiceQuery = null
-                    result.success(q)
+                "voiceChannelReady" -> {
+                    voiceChannelReady = true
+                    result.success(null)
+                    deliverPendingVoiceResult()
+                }
+                "acknowledgeVoiceResult" -> {
+                    val requestId = call.argument<String>("requestId")
+                    if (requestId != null && pendingVoiceResult?.requestId == requestId) {
+                        pendingVoiceResult = null
+                    }
+                    result.success(null)
                 }
                 else -> result.notImplemented()
             }
@@ -361,7 +385,9 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
         }
     }
 
-    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {}
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        voiceChannelReady = false
+    }
 
     private fun flutterViewIn(view: android.view.View?): FlutterView? = when (view) {
         is FlutterView -> view

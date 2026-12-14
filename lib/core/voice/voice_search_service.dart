@@ -4,8 +4,9 @@ import 'dart:io' show Platform;
 import 'package:flutter/services.dart';
 
 /// Bridges SkyStream Flutter UI to Android TV's native
-/// `RecognizerIntent.ACTION_RECOGNIZE_SPEECH` (e.g. Google TV Katniss
-/// `VoiceInputActivity` using the Bluetooth remote microphone).
+/// `RecognizerIntent.ACTION_RECOGNIZE_SPEECH` (preferring Google TV Katniss
+/// using the Bluetooth remote microphone) with an explicit ready/ACK handshake
+/// so cold-start voice queries are never dropped before Dart attaches.
 class VoiceSearchService {
   VoiceSearchService._();
 
@@ -15,31 +16,42 @@ class VoiceSearchService {
 
   static bool _initialized = false;
   static void Function(String query)? _onResult;
+  static String? _lastHandledRequestId;
 
   static void attach({required void Function(String query) onResult}) {
     _onResult = onResult;
-    if (_initialized || !Platform.isAndroid) return;
-    _initialized = true;
+    if (!Platform.isAndroid) return;
 
-    _channel.setMethodCallHandler((call) async {
-      if (call.method == 'onVoiceResult' && call.arguments is Map) {
-        final map = Map<String, dynamic>.from(call.arguments as Map);
-        final query = (map['query'] as String? ?? '').trim();
-        if (query.isNotEmpty) {
-          _onResult?.call(query);
+    if (!_initialized) {
+      _initialized = true;
+      _channel.setMethodCallHandler((call) async {
+        if (call.method == 'onVoiceResult' && call.arguments is Map) {
+          final map = Map<String, dynamic>.from(call.arguments as Map);
+          final requestId = (map['requestId'] as String? ?? '').trim();
+          final query = (map['query'] as String? ?? '').trim();
+
+          if (requestId.isNotEmpty) {
+            unawaited(
+              _channel
+                  .invokeMethod<void>('acknowledgeVoiceResult', {
+                    'requestId': requestId,
+                  })
+                  .catchError((Object _) {}),
+            );
+            if (_lastHandledRequestId == requestId) return;
+            _lastHandledRequestId = requestId;
+          }
+
+          if (query.isNotEmpty) {
+            _onResult?.call(query);
+          }
         }
-      }
-    });
+      });
+    }
 
     unawaited(
       _channel
-          .invokeMethod<String>('getPendingVoiceQuery')
-          .then((pending) {
-            final q = pending?.trim() ?? '';
-            if (q.isNotEmpty) {
-              _onResult?.call(q);
-            }
-          })
+          .invokeMethod<void>('voiceChannelReady')
           .catchError((Object _) {}),
     );
   }
