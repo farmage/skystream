@@ -68,6 +68,14 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
     List<int> sessionExcludedIds = const [],
     CancelToken? cancelToken,
   }) async {
+    // C4.1-02: Discover executor only handles filter_search plans.
+    if (plan.intent != SearchIntent.filterSearch) {
+      return DiscoveryExecutionResult.failed(
+        'unsupported_discovery_intent',
+        warnings: ['expected_filter_search_got_${plan.intent.wireValue}'],
+      );
+    }
+
     final validation = plan.validate();
     if (!validation.isValid) {
       return DiscoveryExecutionResult.failed(
@@ -109,6 +117,7 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
     var catalogsAttempted = 0;
     var catalogsSkippedForUnsupportedGenres = 0;
     var hadPartialCatalogDegradation = false;
+    var genreSemanticsDegraded = false;
     String? lastFailureCode;
     var failedCatalogs = 0;
 
@@ -140,28 +149,39 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
             warnings.add(collapsedGenreWarning);
           }
           collapsedGroups.addAll(batch.collapsedConceptGroups);
+          // C4.1-03: In ALL mode, collapsing distinct concepts into one TMDB
+          // ID degrades strict AND semantics; in ANY mode OR remains valid.
           if (plan.filters.genreMode == FilterCombination.all) {
             hadPartialCatalogDegradation = true;
+            genreSemanticsDegraded = true;
           }
         }
 
-        // Never silently drop all genre constraints and return unfiltered shows.
-        if (batch.ids.isEmpty) {
+        // C4.1-01: Never weaken AND semantics when any concept is unsupported,
+        // and never run an unfiltered query when zero concepts resolve.
+        final skipForUnsupportedAll =
+            plan.filters.genreMode == FilterCombination.all &&
+            batch.unresolvedConcepts.isNotEmpty;
+        if (batch.ids.isEmpty || skipForUnsupportedAll) {
           catalogsSkippedForUnsupportedGenres++;
           warnings.add(
             'unsupported_genres_for_$catalogName:'
             '${batch.unresolvedConcepts.join(',')}',
           );
           hadPartialCatalogDegradation = true;
+          genreSemanticsDegraded = true;
           continue;
         }
 
         if (batch.unresolvedConcepts.isNotEmpty) {
+          // ANY mode with some resolved and some unresolved -> query resolved
+          // genres and mark result partial.
           warnings.add(
             'unresolved_genres_for_$catalogName:'
             '${batch.unresolvedConcepts.join(',')}',
           );
           hadPartialCatalogDegradation = true;
+          genreSemanticsDegraded = true;
         }
 
         final separator = plan.filters.genreMode == FilterCombination.all
@@ -263,9 +283,13 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
     final metadata = <String, Object?>{
       'movie_pages': moviePages,
       'tv_pages': tvPages,
-      if (collapsedGroups.isNotEmpty) 'collapsed_genre_groups': collapsedGroups,
+      if (collapsedGroups.isNotEmpty)
+        'collapsed_genre_groups': List<List<String>>.unmodifiable(
+          collapsedGroups,
+        ),
       if (unresolvedGenres.isNotEmpty)
         'unresolved_genres': List<String>.unmodifiable(unresolvedGenres),
+      if (genreSemanticsDegraded) 'genre_semantics_degraded': true,
       if (appliedSorts.isNotEmpty)
         'applied_sort': Map<String, String>.unmodifiable(appliedSorts),
     };

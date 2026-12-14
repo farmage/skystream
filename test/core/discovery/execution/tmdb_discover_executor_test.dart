@@ -207,6 +207,7 @@ void main() {
       expect(res.metadata['collapsed_genre_groups'], [
         ['science_fiction', 'fantasy'],
       ]);
+      expect(res.metadata['genre_semantics_degraded'], isTrue);
       expect(tvParams!['with_genres'], '10765');
       expect(tvParams!['first_air_date.gte'], '2020-01-01');
       expect(tvParams!['first_air_date.lte'], '2024-12-31');
@@ -261,6 +262,110 @@ void main() {
       expect(calledPaths, ['/discover/movie']);
       expect(bothRes.items.single.tmdbId, 694);
       expect(bothRes.warnings, contains('unsupported_genres_for_tv:horror'));
+    });
+
+    test('never weakens AND when partially unsupported (C4.1-01) and rejects non-filterSearch intents (C4.1-02)', () async {
+      final calledPaths = <String>[];
+      final dio = Dio()
+        ..httpClientAdapter = _FakeDiscoverAdapter((options) {
+          calledPaths.add(options.path);
+          return _json({
+            'results': [
+              {
+                'id': 888,
+                'title': 'Shaun of the Dead',
+                'release_date': '2004-04-09',
+                'popularity': 85.0,
+              },
+            ],
+          });
+        });
+
+      final exec = TmdbHttpDiscoverExecutor(
+        dio: dio,
+        apiKeyProvider: () => 'k',
+      );
+
+      // horror AND comedy on TV -> horror unsupported -> must NOT send with_genres=35!
+      const tvAndPlan = MediaSearchPlan(
+        intent: SearchIntent.filterSearch,
+        target: MediaTarget.tv,
+        filters: PlanFilters(
+          genreConcepts: ['horror', 'comedy'],
+          genreMode: FilterCombination.all,
+        ),
+      );
+      final tvAndRes = await exec.execute(plan: tvAndPlan, locale: esLocale);
+      expect(tvAndRes.status, DiscoveryExecutionStatus.unresolved);
+      expect(calledPaths, isEmpty);
+      expect(tvAndRes.metadata['genre_semantics_degraded'], isTrue);
+
+      // horror AND comedy on BOTH -> queries Movie (27,35) only, skips TV -> partial
+      const bothAndPlan = MediaSearchPlan(
+        intent: SearchIntent.filterSearch,
+        target: MediaTarget.both,
+        filters: PlanFilters(
+          genreConcepts: ['horror', 'comedy'],
+          genreMode: FilterCombination.all,
+        ),
+      );
+      final bothAndRes = await exec.execute(
+        plan: bothAndPlan,
+        locale: esLocale,
+      );
+      expect(bothAndRes.status, DiscoveryExecutionStatus.partial);
+      expect(calledPaths, ['/discover/movie']);
+      expect(bothAndRes.items.single.tmdbId, 888);
+
+      // horror OR comedy on TV -> ANY mode may query comedy (35) and return partial
+      calledPaths.clear();
+      const tvOrPlan = MediaSearchPlan(
+        intent: SearchIntent.filterSearch,
+        target: MediaTarget.tv,
+        filters: PlanFilters(
+          genreConcepts: ['horror', 'comedy'],
+          genreMode: FilterCombination.any,
+        ),
+      );
+      final tvOrRes = await exec.execute(plan: tvOrPlan, locale: esLocale);
+      expect(tvOrRes.status, DiscoveryExecutionStatus.partial);
+      expect(calledPaths, ['/discover/tv']);
+      expect(tvOrRes.warnings, contains('unresolved_genres_for_tv:horror'));
+
+      // Collapsed genres in ANY mode -> normal success with diagnostic metadata (C4.1-03)
+      calledPaths.clear();
+      const tvAnyCollapsed = MediaSearchPlan(
+        intent: SearchIntent.filterSearch,
+        target: MediaTarget.tv,
+        filters: PlanFilters(
+          genreConcepts: ['science_fiction', 'fantasy'],
+          genreMode: FilterCombination.any,
+        ),
+      );
+      final anyCollapsedRes = await exec.execute(
+        plan: tvAnyCollapsed,
+        locale: esLocale,
+      );
+      expect(anyCollapsedRes.status, DiscoveryExecutionStatus.success);
+      expect(
+        anyCollapsedRes.metadata.containsKey('genre_semantics_degraded'),
+        isFalse,
+      );
+      expect(anyCollapsedRes.metadata['collapsed_genre_groups'], [
+        ['science_fiction', 'fantasy'],
+      ]);
+
+      // C4.1-02: Non-filterSearch intents must be rejected without hitting TMDB
+      calledPaths.clear();
+      const personPlan = MediaSearchPlan(
+        intent: SearchIntent.personSearch,
+        target: MediaTarget.movie,
+        entity: PlanEntity(personName: 'Tom Hardy'),
+      );
+      final rejected = await exec.execute(plan: personPlan, locale: esLocale);
+      expect(rejected.status, DiscoveryExecutionStatus.failed);
+      expect(rejected.errorCode, 'unsupported_discovery_intent');
+      expect(calledPaths, isEmpty);
     });
 
     test('enforces sort allowlist, merges MediaTarget.both keeping same numeric movie/tv IDs separate, handles HTTP 429 and CancelToken', () async {
