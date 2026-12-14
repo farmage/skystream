@@ -13,6 +13,15 @@ import 'tmdb_person_executor.dart';
 import 'tmdb_recommendation_executor.dart';
 import 'tmdb_title_search_executor.dart';
 
+/// Controls how [DiscoveryOrchestrator] handles [SearchIntent.titleSearch].
+///
+/// - [execute]: invokes [TmdbTitleSearchExecutor] (e.g. explicit AI prefix
+///   `?`, `ai:`, `gemini:` or standalone AI mode).
+/// - [delegateToExistingSearch]: skips [TmdbTitleSearchExecutor] and leaves
+///   [DiscoverySessionState] unchanged so SkyStream's standard parallel title
+///   searchers own the result without duplicating TMDB requests.
+enum TitleSearchPolicy { execute, delegateToExistingSearch }
+
 /// Unified domain result returned by [DiscoveryOrchestrator.execute].
 @immutable
 class DiscoveryOrchestrationResult {
@@ -52,6 +61,7 @@ abstract interface class DiscoveryOrchestrator {
     required String query,
     required DiscoverySessionState session,
     required DiscoveryLocale locale,
+    TitleSearchPolicy titleSearchPolicy = TitleSearchPolicy.execute,
     CancelToken? cancelToken,
   });
 }
@@ -96,6 +106,7 @@ class DefaultDiscoveryOrchestrator implements DiscoveryOrchestrator {
     required String query,
     required DiscoverySessionState session,
     required DiscoveryLocale locale,
+    TitleSearchPolicy titleSearchPolicy = TitleSearchPolicy.execute,
     CancelToken? cancelToken,
   }) async {
     // 1. Semantic interpretation via GeminiPlanService (zero catalog calls yet).
@@ -148,6 +159,20 @@ class DefaultDiscoveryOrchestrator implements DiscoveryOrchestrator {
       case PlanInterpretationStatus.patch:
       case PlanInterpretationStatus.plan:
         break;
+    }
+
+    // 1b. Delegate plain title searches back to standard parallel searchers
+    // BEFORE mutating session state or executing any TMDB request.
+    if (interpretation.status == PlanInterpretationStatus.plan &&
+        interpretation.plan!.intent == SearchIntent.titleSearch &&
+        titleSearchPolicy == TitleSearchPolicy.delegateToExistingSearch) {
+      return DiscoveryOrchestrationResult(
+        status: DiscoveryExecutionStatus.empty,
+        session: session,
+        appliedIntent: SearchIntent.titleSearch,
+        summary: interpretation.summary,
+        metadata: const {'delegated_to_existing_search': true},
+      );
     }
 
     // 2. Atomic session transition on local copy before executing any catalog I/O.

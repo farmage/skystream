@@ -320,6 +320,26 @@ void main() {
           expect(titleSpy.calls, 1);
           expect(colSpy.calls, 0);
 
+          final existingSession = DiscoverySessionState.empty.startNew(
+            const MediaSearchPlan(
+              intent: SearchIntent.filterSearch,
+              target: MediaTarget.movie,
+              filters: PlanFilters(yearFrom: 2024),
+            ),
+            locale: locale,
+          );
+          final rDelegated = await orchestrator.execute(
+            query: 'Dune',
+            session: existingSession,
+            locale: locale,
+            titleSearchPolicy: TitleSearchPolicy.delegateToExistingSearch,
+          );
+          expect(rDelegated.appliedIntent, SearchIntent.titleSearch);
+          expect(rDelegated.metadata['delegated_to_existing_search'], isTrue);
+          expect(rDelegated.items, isEmpty);
+          expect(rDelegated.session, existingSession);
+          expect(titleSpy.calls, 1);
+
           // 2. personSearch
           nextInterpretation = PlanInterpretationResult.plan(
             const MediaSearchPlan(

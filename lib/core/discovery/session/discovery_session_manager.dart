@@ -31,6 +31,7 @@ class DiscoverySessionManager {
   Future<DiscoveryOrchestrationResult> runQuery({
     required String query,
     required DiscoveryLocale locale,
+    TitleSearchPolicy titleSearchPolicy = TitleSearchPolicy.execute,
     CancelToken? externalCancelToken,
   }) async {
     // Cancel any previous in-flight request in this session.
@@ -62,6 +63,7 @@ class DiscoverySessionManager {
         query: query,
         session: _state,
         locale: locale,
+        titleSearchPolicy: titleSearchPolicy,
         cancelToken: token,
       );
 
