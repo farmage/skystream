@@ -120,6 +120,12 @@ class DiscoverySessionState {
     MediaSearchPlan plan, {
     required DiscoveryLocale locale,
   }) {
+    if (plan.sessionOperation != SessionOperation.newSession) {
+      throw ArgumentError(
+        'startNew() requires SessionOperation.newSession, '
+        'got "${plan.sessionOperation.wireValue}"',
+      );
+    }
     final validation = plan.validateAgainstSession(hasActiveSession: false);
     if (!validation.isValid) {
       throw ArgumentError(
@@ -147,6 +153,12 @@ class DiscoverySessionState {
     MediaSearchPlan plan, {
     DiscoveryLocale? locale,
   }) {
+    if (plan.sessionOperation != SessionOperation.replace) {
+      throw ArgumentError(
+        'replacePlan() requires SessionOperation.replace, '
+        'got "${plan.sessionOperation.wireValue}"',
+      );
+    }
     if (activePlan == null) {
       throw StateError(
         'Cannot apply SessionOperation.replace without an active session',

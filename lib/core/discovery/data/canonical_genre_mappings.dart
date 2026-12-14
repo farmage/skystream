@@ -84,16 +84,21 @@ class GenreResolution {
 }
 
 /// Batch resolution output for a list of canonical concepts against one catalog
-/// (`movie` or `tv`), explicitly separating matched TMDB IDs from unresolved
-/// concepts.
+/// (`movie` or `tv`), explicitly separating matched TMDB IDs, unresolved
+/// concepts, and many-to-one collapsed concept groups (C2-01).
 @immutable
 class GenreBatchResolution {
   final List<int> ids;
   final List<String> unresolvedConcepts;
 
+  /// Groups of two or more distinct canonical concepts that resolved to the
+  /// same TMDB genre ID (e.g. `['science_fiction', 'fantasy']` -> TV `10765`).
+  final List<List<String>> collapsedConceptGroups;
+
   const GenreBatchResolution({
     required this.ids,
     required this.unresolvedConcepts,
+    this.collapsedConceptGroups = const [],
   });
 }
 
@@ -210,8 +215,8 @@ class CanonicalGenreRegistry {
     Iterable<String> concepts,
     MediaTarget target,
   ) {
-    final seenIds = <int>{};
     final ids = <int>[];
+    final conceptsById = <int, List<String>>{};
     final unresolved = <String>[];
 
     for (final raw in concepts) {
@@ -219,14 +224,26 @@ class CanonicalGenreRegistry {
       final id = target == MediaTarget.movie ? res?.movieId : res?.tvId;
       if (id == null) {
         unresolved.add(raw);
-      } else if (seenIds.add(id)) {
+        continue;
+      }
+      final bucket = conceptsById.putIfAbsent(id, () {
         ids.add(id);
+        return <String>[];
+      });
+      if (!bucket.contains(res!.concept)) {
+        bucket.add(res.concept);
       }
     }
+
+    final collapsed = <List<String>>[
+      for (final group in conceptsById.values)
+        if (group.length > 1) List.unmodifiable(group),
+    ];
 
     return GenreBatchResolution(
       ids: List.unmodifiable(ids),
       unresolvedConcepts: List.unmodifiable(unresolved),
+      collapsedConceptGroups: List.unmodifiable(collapsed),
     );
   }
 }

@@ -581,6 +581,13 @@ void main() {
         locale: ruLocale,
       );
       expect(() => active.replacePlan(invalidPlan), throwsArgumentError);
+
+      expect(
+        () =>
+            DiscoverySessionState.empty.startNew(replacePlan, locale: ruLocale),
+        throwsArgumentError,
+      );
+      expect(() => active.replacePlan(initialPlan), throwsArgumentError);
     });
   });
 }

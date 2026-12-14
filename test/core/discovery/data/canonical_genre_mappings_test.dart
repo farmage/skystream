@@ -184,6 +184,9 @@ void main() {
       ]);
       expect(tvBatch.ids, [10765]);
       expect(tvBatch.unresolvedConcepts, ['horror', 'unknown_concept']);
+      expect(tvBatch.collapsedConceptGroups, [
+        ['science_fiction', 'fantasy'],
+      ]);
 
       final movieBatch = CanonicalGenreRegistry.resolveForMovie(const [
         'science_fiction',
@@ -192,6 +195,7 @@ void main() {
       ]);
       expect(movieBatch.ids, [878, 14]);
       expect(movieBatch.unresolvedConcepts, ['reality']);
+      expect(movieBatch.collapsedConceptGroups, isEmpty);
     });
   });
 }
