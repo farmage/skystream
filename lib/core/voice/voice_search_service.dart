@@ -30,7 +30,7 @@ class VoiceSearchService {
           final requestId = (map['requestId'] as String? ?? '').trim();
           final query = (map['query'] as String? ?? '').trim();
 
-          if (requestId.isNotEmpty) {
+          if (requestId.isNotEmpty && _lastHandledRequestId == requestId) {
             unawaited(
               _channel
                   .invokeMethod<void>('acknowledgeVoiceResult', {
@@ -38,12 +38,22 @@ class VoiceSearchService {
                   })
                   .catchError((Object _) {}),
             );
-            if (_lastHandledRequestId == requestId) return;
-            _lastHandledRequestId = requestId;
+            return;
           }
 
           if (query.isNotEmpty) {
             _onResult?.call(query);
+          }
+
+          if (requestId.isNotEmpty) {
+            _lastHandledRequestId = requestId;
+            unawaited(
+              _channel
+                  .invokeMethod<void>('acknowledgeVoiceResult', {
+                    'requestId': requestId,
+                  })
+                  .catchError((Object _) {}),
+            );
           }
         }
       });
