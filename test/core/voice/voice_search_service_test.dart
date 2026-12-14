@@ -20,7 +20,10 @@ void main() {
         .setMockMethodCallHandler(channel, (call) async {
           sentCalls.add(call);
           if (call.method == 'isVoiceSearchAvailable') return true;
-          if (call.method == 'startVoiceSearch') return true;
+          if (call.method == 'startVoiceSearch' ||
+              call.method == 'restartVoiceSearch') {
+            return true;
+          }
           return null;
         });
   });
@@ -110,7 +113,7 @@ void main() {
       VoiceInputLanguageMode.russian,
     );
     final startCall = sentCalls.lastWhere(
-      (c) => c.method == 'startVoiceSearch',
+      (c) => c.method == 'restartVoiceSearch',
     );
     expect((startCall.arguments as Map)['languageTag'], 'ru-RU');
   });

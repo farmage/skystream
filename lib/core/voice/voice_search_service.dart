@@ -196,11 +196,13 @@ class VoiceSearchService {
 
   static Future<bool> startVoiceSearch({
     VoiceInputLanguageMode? languageMode,
+    bool forceRestart = false,
   }) async {
     if (!isAndroidCheck()) return false;
     final effectiveMode = languageMode ?? sessionState.value.languageMode;
+    final method = forceRestart ? 'restartVoiceSearch' : 'startVoiceSearch';
     try {
-      return await _channel.invokeMethod<bool>('startVoiceSearch', {
+      return await _channel.invokeMethod<bool>(method, {
             if (effectiveMode.bcp47Tag != null)
               'languageTag': effectiveMode.bcp47Tag,
           }) ??
@@ -232,7 +234,7 @@ class VoiceSearchService {
     } catch (_) {}
     await _syncPreferredLanguageToNative(mode);
     if (restartListening) {
-      await startVoiceSearch(languageMode: mode);
+      await startVoiceSearch(languageMode: mode, forceRestart: true);
     }
   }
 

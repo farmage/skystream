@@ -87,27 +87,42 @@ class SpeechRecognitionCoordinator(
         }
     }
 
-    fun start(config: SpeechRecognitionConfig = SpeechRecognitionConfig()): Boolean {
+    fun start(
+        config: SpeechRecognitionConfig = SpeechRecognitionConfig(),
+        forceRestart: Boolean = false,
+    ): Boolean {
         if (!isAvailable()) {
             emitError("unavailable")
             return false
         }
 
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            mainHandler.post { startInternal(config) }
+            mainHandler.post { startInternal(config, forceRestart) }
             return true
         }
-        return startInternal(config)
+        return startInternal(config, forceRestart)
     }
 
-    private fun startInternal(config: SpeechRecognitionConfig): Boolean {
+    fun restart(config: SpeechRecognitionConfig = SpeechRecognitionConfig()): Boolean =
+        start(config = config, forceRestart = true)
+
+    private fun startInternal(
+        config: SpeechRecognitionConfig,
+        forceRestart: Boolean,
+    ): Boolean {
+        if (pendingVoiceResult != null) {
+            emitError("previous_result_pending")
+            return false
+        }
         if (state == VoiceRecognitionState.PERMISSION_REQUESTING) {
             return false
         }
 
-        // If a previous session is still active (e.g. user switched language
-        // in the overlay), tear it down cleanly before opening a fresh session.
         if (recognizer != null || isActiveState(state)) {
+            if (!forceRestart) {
+                emitError("busy")
+                return false
+            }
             teardownRecognizer(cancelFirst = true)
         }
 
@@ -163,6 +178,9 @@ class SpeechRecognitionCoordinator(
 
     fun onActivityStop() {
         runOnMain {
+            if (state != VoiceRecognitionState.PERMISSION_REQUESTING) {
+                pendingConfigAfterPermission = null
+            }
             if (recognizer != null || isActiveState(state)) {
                 val sessionId = activeSessionId
                 teardownRecognizer(cancelFirst = true)
@@ -318,10 +336,12 @@ class SpeechRecognitionCoordinator(
                 }
 
                 updateState(VoiceRecognitionState.IDLE)
-                pendingVoiceResult = PendingVoiceResult(
-                    requestId = sessionId,
-                    query = query,
-                )
+                if (pendingVoiceResult == null) {
+                    pendingVoiceResult = PendingVoiceResult(
+                        requestId = sessionId,
+                        query = query,
+                    )
+                }
                 if (voiceChannelReady) {
                     deliverPendingVoiceResult()
                 }

@@ -121,6 +121,14 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
                         ),
                     )
                 }
+                "restartVoiceSearch" -> {
+                    val languageTag = call.argument<String>("languageTag")
+                    result.success(
+                        voiceCoordinator.restart(
+                            SpeechRecognitionConfig(languageTag = languageTag),
+                        ),
+                    )
+                }
                 "cancelVoiceSearch" -> {
                     voiceCoordinator.cancel()
                     result.success(null)

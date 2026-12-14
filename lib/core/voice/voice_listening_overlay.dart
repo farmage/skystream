@@ -117,6 +117,8 @@ class _VoiceListeningOverlayState extends State<_VoiceListeningOverlay>
             return 'Didn’t catch that';
           case 'network':
             return 'Speech service offline';
+          case 'previous_result_pending':
+            return 'Finishing previous request…';
           case 'unavailable':
             return 'Voice search unavailable';
           default:
