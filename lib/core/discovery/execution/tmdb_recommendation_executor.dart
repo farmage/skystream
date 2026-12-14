@@ -1,0 +1,723 @@
+import 'package:dio/dio.dart';
+
+import '../../config/tmdb_config.dart';
+import '../../domain/entity/multimedia_item.dart';
+import '../data/canonical_genre_mappings.dart';
+import '../domain/discovery_enums.dart';
+import '../domain/discovery_locale.dart';
+import '../domain/media_search_plan.dart';
+import 'execution_contracts.dart';
+import 'tmdb_discover_executor.dart';
+
+/// Executes verified TMDB recommendation lookups from a validated
+/// [MediaSearchPlan] with [SearchIntent.recommendation].
+///
+/// Resolves `seedEntities` strictly to TMDB IDs before querying
+/// `/{movie|tv}/{id}/recommendations` (falling back to `/similar` only when
+/// filtered recommendations are insufficient), applies remaining plan filters,
+/// deduplicates by `(contentType, tmdbId)`, and records seed provenance in
+/// `metadata`.
+abstract interface class TmdbRecommendationExecutor {
+  Future<DiscoveryExecutionResult<MultimediaItem>> execute({
+    required MediaSearchPlan plan,
+    required DiscoveryLocale locale,
+    List<int> sessionExcludedIds = const [],
+    CancelToken? cancelToken,
+  });
+}
+
+class _ResolvedSeed {
+  final SeedEntity seed;
+  final int tmdbId;
+  final String mediaType; // 'movie' or 'tv'
+
+  const _ResolvedSeed({
+    required this.seed,
+    required this.tmdbId,
+    required this.mediaType,
+  });
+}
+
+/// Default HTTP implementation of [TmdbRecommendationExecutor] backed by TMDB v3.
+class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
+  TmdbHttpRecommendationExecutor({
+    required Dio dio,
+    String Function()? apiKeyProvider,
+    TmdbDiscoverExecutor? discoverFallback,
+    this.maxResults = 30,
+    this.minResultsPerSeed = 8,
+  }) : _dio = Dio(dio.options.copyWith(baseUrl: TmdbConfig.baseUrl)),
+       _apiKeyProvider = apiKeyProvider ?? (() => TmdbConfig.apiKey),
+       _discoverFallback =
+           discoverFallback ??
+           TmdbHttpDiscoverExecutor(
+             dio: dio,
+             apiKeyProvider: apiKeyProvider,
+             maxResults: maxResults,
+           ) {
+    if (maxResults < 1) {
+      throw ArgumentError.value(maxResults, 'maxResults', 'must be >= 1');
+    }
+    if (minResultsPerSeed < 1) {
+      throw ArgumentError.value(
+        minResultsPerSeed,
+        'minResultsPerSeed',
+        'must be >= 1',
+      );
+    }
+    _dio.httpClientAdapter = dio.httpClientAdapter;
+    _dio.interceptors.addAll(dio.interceptors);
+  }
+
+  final Dio _dio;
+  final String Function() _apiKeyProvider;
+  final TmdbDiscoverExecutor _discoverFallback;
+  final int maxResults;
+  final int minResultsPerSeed;
+
+  static final RegExp _punctuationRegex = RegExp(
+    r'[^\p{L}\p{N}\s]+',
+    unicode: true,
+  );
+  static final RegExp _whitespaceRegex = RegExp(r'\s+');
+
+  @override
+  Future<DiscoveryExecutionResult<MultimediaItem>> execute({
+    required MediaSearchPlan plan,
+    required DiscoveryLocale locale,
+    List<int> sessionExcludedIds = const [],
+    CancelToken? cancelToken,
+  }) async {
+    if (plan.intent != SearchIntent.recommendation) {
+      return DiscoveryExecutionResult.failed(
+        'unsupported_discovery_intent',
+        warnings: ['expected_recommendation_got_${plan.intent.wireValue}'],
+      );
+    }
+
+    final validation = plan.validate();
+    if (!validation.isValid) {
+      return DiscoveryExecutionResult.failed(
+        'invalid_search_plan',
+        warnings: validation.errors,
+      );
+    }
+
+    if (plan.blocksExecution) {
+      return DiscoveryExecutionResult.failed(
+        'plan_requires_clarification',
+        warnings: [
+          if (plan.clarificationReason != null) plan.clarificationReason!,
+        ],
+      );
+    }
+
+    final apiKey = _apiKeyProvider().trim();
+    if (apiKey.isEmpty) {
+      return DiscoveryExecutionResult.failed('tmdb_api_key_missing');
+    }
+
+    final seeds = plan.recommendation.seedEntities;
+
+    // Seedless recommendation: delegate to Discover if catalog filters exist.
+    if (seeds.isEmpty) {
+      if (!plan.hasAnyFilter) {
+        return DiscoveryExecutionResult.unresolved(
+          warnings: const ['no_seed_entities_or_catalog_filters'],
+        );
+      }
+      final filterPlan = MediaSearchPlan(
+        schemaVersion: plan.schemaVersion,
+        intent: SearchIntent.filterSearch,
+        target: plan.target,
+        sessionOperation: plan.sessionOperation,
+        filters: plan.filters,
+        excludedIds: plan.excludedIds,
+      );
+      final discoverResult = await _discoverFallback.execute(
+        plan: filterPlan,
+        locale: locale,
+        sessionExcludedIds: sessionExcludedIds,
+        cancelToken: cancelToken,
+      );
+      return _withSourceMetadata(discoverResult, const ['discover']);
+    }
+
+    final warnings = <String>[];
+    final resolvedSeeds = <_ResolvedSeed>[];
+    final unresolvedSeedTitles = <String>[];
+    final ambiguousCandidatesBySeed = <String, List<EntityCandidate>>{};
+    final allAmbiguousCandidates = <EntityCandidate>[];
+    var seedNetworkFailures = 0;
+    String? lastErrorCode;
+
+    // Step 1: Strictly resolve each SeedEntity (max 5 enforced by validation).
+    for (final seed in seeds) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw DioException(
+          requestOptions: RequestOptions(path: '/search/movie'),
+          type: DioExceptionType.cancel,
+        );
+      }
+      try {
+        final resolution = await _resolveSeed(
+          seed: seed,
+          apiKey: apiKey,
+          locale: locale,
+          cancelToken: cancelToken,
+        );
+        if (resolution.isResolved) {
+          resolvedSeeds.add(resolution.resolved!);
+        } else if (resolution.isAmbiguous) {
+          warnings.add('ambiguous_seed:${seed.title}');
+          ambiguousCandidatesBySeed[seed.title] = resolution.candidates;
+          allAmbiguousCandidates.addAll(resolution.candidates);
+        } else {
+          warnings.add('unresolved_seed:${seed.title}');
+          unresolvedSeedTitles.add(seed.title);
+        }
+      } on DioException catch (e) {
+        if (CancelToken.isCancel(e)) rethrow;
+        seedNetworkFailures++;
+        lastErrorCode = _dioErrorCode(e);
+        warnings.add('seed_lookup_failed:${seed.title}:$lastErrorCode');
+      }
+    }
+
+    if (resolvedSeeds.isEmpty) {
+      if (seedNetworkFailures == seeds.length) {
+        return DiscoveryExecutionResult.failed(
+          lastErrorCode ?? 'seed_lookup_failed',
+          warnings: warnings,
+        );
+      }
+      if (allAmbiguousCandidates.length >= 2) {
+        return DiscoveryExecutionResult.ambiguous(
+          allAmbiguousCandidates,
+          warnings: warnings,
+          metadata: {
+            if (unresolvedSeedTitles.isNotEmpty)
+              'unresolved_seeds': List<String>.unmodifiable(
+                unresolvedSeedTitles,
+              ),
+          },
+        );
+      }
+      return DiscoveryExecutionResult.unresolved(
+        warnings: warnings,
+        metadata: {
+          if (unresolvedSeedTitles.isNotEmpty)
+            'unresolved_seeds': List<String>.unmodifiable(unresolvedSeedTitles),
+        },
+      );
+    }
+
+    // Step 2: Fetch /recommendations (and /similar fallback if insufficient)
+    // for each verified seed, tracking provenance per item.
+    final excludedIds = <int>{
+      ...sessionExcludedIds,
+      ...plan.excludedIds,
+      for (final s in resolvedSeeds) s.tmdbId,
+    };
+
+    final sourcesUsed = <String>{};
+    final itemsByKey = <(MultimediaContentType, int), MultimediaItem>{};
+    final scoreByKey = <(MultimediaContentType, int), double>{};
+    final provenanceByKey = <(MultimediaContentType, int), List<int>>{};
+    var seedEndpointFailures = 0;
+
+    // Pre-resolve genre filters per catalog for post-filtering.
+    final movieGenreBatch = plan.filters.genreConcepts.isEmpty
+        ? null
+        : CanonicalGenreRegistry.resolveForMovie(plan.filters.genreConcepts);
+    final tvGenreBatch = plan.filters.genreConcepts.isEmpty
+        ? null
+        : CanonicalGenreRegistry.resolveForTv(plan.filters.genreConcepts);
+
+    for (final resolved in resolvedSeeds) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw DioException(
+          requestOptions: RequestOptions(
+            path: '/${resolved.mediaType}/${resolved.tmdbId}/recommendations',
+          ),
+          type: DioExceptionType.cancel,
+        );
+      }
+
+      var acceptedForSeed = 0;
+
+      try {
+        final recResp = await _dio.get<Map<String, dynamic>>(
+          '/${resolved.mediaType}/${resolved.tmdbId}/recommendations',
+          queryParameters: {
+            'api_key': apiKey,
+            'language': locale.metadataLanguage,
+            'page': 1,
+          },
+          cancelToken: cancelToken,
+        );
+        sourcesUsed.add('recommendations');
+        acceptedForSeed += _ingestCandidates(
+          rawList: _extractList(recResp.data?['results']),
+          seed: resolved,
+          plan: plan,
+          locale: locale,
+          excludedIds: excludedIds,
+          movieGenreBatch: movieGenreBatch,
+          tvGenreBatch: tvGenreBatch,
+          itemsByKey: itemsByKey,
+          scoreByKey: scoreByKey,
+          provenanceByKey: provenanceByKey,
+        );
+      } on DioException catch (e) {
+        if (CancelToken.isCancel(e)) rethrow;
+        seedEndpointFailures++;
+        lastErrorCode = _dioErrorCode(e);
+        warnings.add(
+          'recommendations_failed:${resolved.mediaType}:${resolved.tmdbId}:$lastErrorCode',
+        );
+        continue;
+      }
+
+      // Bounded fallback to /similar ONLY if /recommendations yielded too few
+      // filtered candidates; empty /similar or transient /similar miss never
+      // discards valid recommendations.
+      if (acceptedForSeed < minResultsPerSeed) {
+        try {
+          final simResp = await _dio.get<Map<String, dynamic>>(
+            '/${resolved.mediaType}/${resolved.tmdbId}/similar',
+            queryParameters: {
+              'api_key': apiKey,
+              'language': locale.metadataLanguage,
+              'page': 1,
+            },
+            cancelToken: cancelToken,
+          );
+          final simRaw = _extractList(simResp.data?['results']);
+          if (simRaw.isNotEmpty) {
+            sourcesUsed.add('similar');
+            _ingestCandidates(
+              rawList: simRaw,
+              seed: resolved,
+              plan: plan,
+              locale: locale,
+              excludedIds: excludedIds,
+              movieGenreBatch: movieGenreBatch,
+              tvGenreBatch: tvGenreBatch,
+              itemsByKey: itemsByKey,
+              scoreByKey: scoreByKey,
+              provenanceByKey: provenanceByKey,
+            );
+          }
+        } on DioException catch (e) {
+          if (CancelToken.isCancel(e)) rethrow;
+          warnings.add(
+            'similar_fallback_failed:${resolved.mediaType}:${resolved.tmdbId}:${_dioErrorCode(e)}',
+          );
+        }
+      }
+    }
+
+    final metadata = <String, Object?>{
+      'seed_tmdb_ids': List<int>.unmodifiable([
+        for (final s in resolvedSeeds) s.tmdbId,
+      ]),
+      'recommendation_sources': List<String>.unmodifiable(sourcesUsed),
+      if (unresolvedSeedTitles.isNotEmpty)
+        'unresolved_seeds': List<String>.unmodifiable(unresolvedSeedTitles),
+      if (ambiguousCandidatesBySeed.isNotEmpty)
+        'ambiguous_seeds': List<String>.unmodifiable(
+          ambiguousCandidatesBySeed.keys,
+        ),
+    };
+
+    if (itemsByKey.isEmpty && seedEndpointFailures == resolvedSeeds.length) {
+      return DiscoveryExecutionResult.failed(
+        lastErrorCode ?? 'recommendations_failed',
+        warnings: warnings,
+        metadata: metadata,
+      );
+    }
+
+    if (itemsByKey.isEmpty) {
+      return DiscoveryExecutionResult.empty(
+        warnings: warnings,
+        metadata: metadata,
+      );
+    }
+
+    // Rank: items corroborated by multiple seeds first, then TMDB popularity/score,
+    // with deterministic TMDB ID tie-breaker.
+    final keys = itemsByKey.keys.toList()
+      ..sort((a, b) {
+        final provCmp = provenanceByKey[b]!.length.compareTo(
+          provenanceByKey[a]!.length,
+        );
+        if (provCmp != 0) return provCmp;
+        final scoreCmp = scoreByKey[b]!.compareTo(scoreByKey[a]!);
+        if (scoreCmp != 0) return scoreCmp;
+        return a.$2.compareTo(b.$2);
+      });
+
+    final cappedKeys = keys.length > maxResults
+        ? keys.sublist(0, maxResults)
+        : keys;
+    final items = [for (final k in cappedKeys) itemsByKey[k]!];
+    final provenanceMap = <String, List<int>>{
+      for (final k in cappedKeys)
+        '${k.$1 == MultimediaContentType.series ? 'tv' : 'movie'}:${k.$2}':
+            List<int>.unmodifiable(provenanceByKey[k]!),
+    };
+    final finalMetadata = <String, Object?>{
+      ...metadata,
+      'item_provenance': Map<String, List<int>>.unmodifiable(provenanceMap),
+    };
+
+    final isPartial =
+        unresolvedSeedTitles.isNotEmpty ||
+        ambiguousCandidatesBySeed.isNotEmpty ||
+        seedNetworkFailures > 0 ||
+        seedEndpointFailures > 0;
+
+    if (isPartial) {
+      return DiscoveryExecutionResult.partial(
+        items,
+        warnings: warnings,
+        metadata: finalMetadata,
+      );
+    }
+
+    return DiscoveryExecutionResult.success(
+      items,
+      warnings: warnings,
+      metadata: finalMetadata,
+    );
+  }
+
+  Future<EntityResolution<_ResolvedSeed>> _resolveSeed({
+    required SeedEntity seed,
+    required String apiKey,
+    required DiscoveryLocale locale,
+    required CancelToken? cancelToken,
+  }) async {
+    final searchTargets = switch (seed.target) {
+      MediaTarget.movie => const ['movie'],
+      MediaTarget.tv => const ['tv'],
+      MediaTarget.both => const ['movie', 'tv'],
+    };
+
+    final normTitle = _normalize(seed.title);
+    final normOrig = seed.originalTitle != null
+        ? _normalize(seed.originalTitle!)
+        : null;
+
+    final exactCandidates = <({EntityCandidate candidate, String mediaType})>[];
+    final seen = <(String, int)>{};
+
+    for (final mediaType in searchTargets) {
+      final path = mediaType == 'movie' ? '/search/movie' : '/search/tv';
+      final params = <String, dynamic>{
+        'api_key': apiKey,
+        'query': seed.originalTitle ?? seed.title,
+        'language': locale.metadataLanguage,
+        'include_adult': false,
+        'page': 1,
+      };
+      if (seed.year != null) {
+        params[mediaType == 'movie' ? 'year' : 'first_air_date_year'] =
+            seed.year;
+      }
+
+      final resp = await _dio.get<Map<String, dynamic>>(
+        path,
+        queryParameters: params,
+        cancelToken: cancelToken,
+      );
+
+      for (final raw in _extractList(resp.data?['results'])) {
+        final id = raw['id'];
+        if (id is! int || id <= 0) continue;
+        if (!seen.add((mediaType, id))) continue;
+
+        final rawName =
+            ((mediaType == 'movie' ? raw['title'] : raw['name']) as String?)
+                ?.trim() ??
+            '';
+        final rawOrig =
+            ((mediaType == 'movie'
+                        ? raw['original_title']
+                        : raw['original_name'])
+                    as String?)
+                ?.trim() ??
+            '';
+        final rawDate =
+            ((mediaType == 'movie'
+                        ? raw['release_date']
+                        : raw['first_air_date'])
+                    as String?)
+                ?.trim() ??
+            '';
+        final year = rawDate.isEmpty ? null : DateTime.tryParse(rawDate)?.year;
+
+        final normName = _normalize(rawName);
+        final normCandOrig = _normalize(rawOrig);
+        final titleMatches =
+            normName == normTitle ||
+            normCandOrig == normTitle ||
+            (normOrig != null &&
+                (normName == normOrig || normCandOrig == normOrig));
+        if (!titleMatches) continue;
+
+        if (seed.year != null && year != seed.year) continue;
+
+        final popularity = (raw['popularity'] as num?)?.toDouble();
+        exactCandidates.add((
+          mediaType: mediaType,
+          candidate: EntityCandidate(
+            id: id,
+            entityType: mediaType,
+            name: rawName.isNotEmpty ? rawName : rawOrig,
+            originalName: rawOrig.isNotEmpty ? rawOrig : null,
+            year: year,
+            imageUrl: _posterUrl(raw['poster_path'] as String?),
+            rankScore: popularity != null && popularity.isFinite
+                ? popularity
+                : null,
+          ),
+        ));
+      }
+    }
+
+    if (exactCandidates.isEmpty) {
+      return EntityResolution.unresolved();
+    }
+    if (exactCandidates.length == 1) {
+      final only = exactCandidates.single;
+      return EntityResolution.resolved(
+        _ResolvedSeed(
+          seed: seed,
+          tmdbId: only.candidate.id,
+          mediaType: only.mediaType,
+        ),
+      );
+    }
+    return EntityResolution.ambiguous([
+      for (final c in exactCandidates) c.candidate,
+    ]);
+  }
+
+  int _ingestCandidates({
+    required List<Map<String, dynamic>> rawList,
+    required _ResolvedSeed seed,
+    required MediaSearchPlan plan,
+    required DiscoveryLocale locale,
+    required Set<int> excludedIds,
+    required GenreBatchResolution? movieGenreBatch,
+    required GenreBatchResolution? tvGenreBatch,
+    required Map<(MultimediaContentType, int), MultimediaItem> itemsByKey,
+    required Map<(MultimediaContentType, int), double> scoreByKey,
+    required Map<(MultimediaContentType, int), List<int>> provenanceByKey,
+  }) {
+    var accepted = 0;
+
+    for (final raw in rawList) {
+      final id = raw['id'];
+      if (id is! int || id <= 0) continue;
+      if (excludedIds.contains(id)) continue;
+
+      final mediaType =
+          (raw['media_type'] as String?)?.trim().toLowerCase() ??
+          seed.mediaType;
+      if (mediaType != 'movie' && mediaType != 'tv') continue;
+      if (plan.target == MediaTarget.movie && mediaType != 'movie') continue;
+      if (plan.target == MediaTarget.tv && mediaType != 'tv') continue;
+
+      if (!_passesPlanFilters(
+        raw: raw,
+        mediaType: mediaType,
+        filters: plan.filters,
+        locale: locale,
+        genreBatch: mediaType == 'movie' ? movieGenreBatch : tvGenreBatch,
+      )) {
+        continue;
+      }
+
+      final contentType = mediaType == 'tv'
+          ? MultimediaContentType.series
+          : MultimediaContentType.movie;
+      final key = (contentType, id);
+
+      final prov = provenanceByKey.putIfAbsent(key, () => <int>[]);
+      if (!prov.contains(seed.tmdbId)) {
+        prov.add(seed.tmdbId);
+      }
+
+      if (!itemsByKey.containsKey(key)) {
+        final normalized = <String, dynamic>{...raw, 'media_type': mediaType};
+        final base = MultimediaItem.fromTmdbJson(normalized);
+        final rawDate =
+            ((mediaType == 'movie'
+                        ? raw['release_date']
+                        : raw['first_air_date'])
+                    as String?)
+                ?.trim() ??
+            '';
+        final parsedDate = rawDate.isEmpty ? null : DateTime.tryParse(rawDate);
+
+        itemsByKey[key] = MultimediaItem(
+          title: base.title,
+          url: 'tmdb://$mediaType/$id',
+          posterUrl: base.posterUrl,
+          bannerUrl: base.bannerUrl,
+          description: base.description,
+          contentType: contentType,
+          year: parsedDate?.year,
+          score: base.score,
+          tmdbId: id,
+          imdbId: base.imdbId,
+        );
+        final pop = (raw['popularity'] as num?)?.toDouble() ?? 0.0;
+        final vote = (raw['vote_average'] as num?)?.toDouble() ?? 0.0;
+        scoreByKey[key] = (pop.isFinite ? pop : 0.0) + (vote * 5.0);
+        accepted++;
+      }
+    }
+
+    return accepted;
+  }
+
+  bool _passesPlanFilters({
+    required Map<String, dynamic> raw,
+    required String mediaType,
+    required PlanFilters filters,
+    required DiscoveryLocale locale,
+    required GenreBatchResolution? genreBatch,
+  }) {
+    if (filters.genreConcepts.isNotEmpty) {
+      if (genreBatch == null || genreBatch.ids.isEmpty) return false;
+      if (filters.genreMode == FilterCombination.all &&
+          genreBatch.unresolvedConcepts.isNotEmpty) {
+        return false;
+      }
+      final rawGenreIds = raw['genre_ids'];
+      final itemGenres = <int>{
+        if (rawGenreIds is List)
+          for (final g in rawGenreIds)
+            if (g is int) g,
+      };
+      if (filters.genreMode == FilterCombination.all) {
+        if (!genreBatch.ids.every(itemGenres.contains)) return false;
+      } else {
+        if (!genreBatch.ids.any(itemGenres.contains)) return false;
+      }
+    }
+
+    final rawDate =
+        ((mediaType == 'movie' ? raw['release_date'] : raw['first_air_date'])
+                as String?)
+            ?.trim() ??
+        '';
+    final year = rawDate.isEmpty ? null : DateTime.tryParse(rawDate)?.year;
+    if (filters.yearFrom != null &&
+        (year == null || year < filters.yearFrom!)) {
+      return false;
+    }
+    if (filters.yearTo != null && (year == null || year > filters.yearTo!)) {
+      return false;
+    }
+
+    if (filters.minimumRating != null) {
+      final rating = (raw['vote_average'] as num?)?.toDouble();
+      if (rating == null || rating < filters.minimumRating!) return false;
+    }
+
+    if (filters.minimumVoteCount != null) {
+      final votes = (raw['vote_count'] as num?)?.toInt();
+      if (votes == null || votes < filters.minimumVoteCount!) return false;
+    }
+
+    final origLang = filters.originalLanguage ?? locale.originalLanguage;
+    if (origLang != null && origLang.isNotEmpty) {
+      final itemLang = (raw['original_language'] as String?)
+          ?.trim()
+          .toLowerCase();
+      if (itemLang != origLang.toLowerCase()) return false;
+    }
+
+    return true;
+  }
+
+  static DiscoveryExecutionResult<MultimediaItem> _withSourceMetadata(
+    DiscoveryExecutionResult<MultimediaItem> base,
+    List<String> sources,
+  ) {
+    final merged = <String, Object?>{
+      ...base.metadata,
+      'recommendation_sources': List<String>.unmodifiable(sources),
+    };
+    return switch (base.status) {
+      DiscoveryExecutionStatus.success => DiscoveryExecutionResult.success(
+        base.items,
+        warnings: base.warnings,
+        isInferred: base.isInferred,
+        metadata: merged,
+      ),
+      DiscoveryExecutionStatus.partial => DiscoveryExecutionResult.partial(
+        base.items,
+        warnings: base.warnings,
+        isInferred: base.isInferred,
+        metadata: merged,
+      ),
+      DiscoveryExecutionStatus.empty => DiscoveryExecutionResult.empty(
+        warnings: base.warnings,
+        metadata: merged,
+      ),
+      DiscoveryExecutionStatus.ambiguous => DiscoveryExecutionResult.ambiguous(
+        base.candidates,
+        warnings: base.warnings,
+        metadata: merged,
+      ),
+      DiscoveryExecutionStatus.unresolved =>
+        DiscoveryExecutionResult.unresolved(
+          warnings: base.warnings,
+          metadata: merged,
+        ),
+      DiscoveryExecutionStatus.failed => DiscoveryExecutionResult.failed(
+        base.errorCode ?? 'discover_failed',
+        warnings: base.warnings,
+        metadata: merged,
+      ),
+    };
+  }
+
+  static String _normalize(String raw) => raw
+      .toLowerCase()
+      .replaceAll(_punctuationRegex, ' ')
+      .replaceAll(_whitespaceRegex, ' ')
+      .trim();
+
+  static List<Map<String, dynamic>> _extractList(Object? raw) {
+    if (raw is! List) return const [];
+    return [
+      for (final item in raw)
+        if (item is Map) Map<String, dynamic>.from(item),
+    ];
+  }
+
+  static String? _posterUrl(String? path) {
+    if (path == null || path.trim().isEmpty) return null;
+    return '${TmdbConfig.posterSizeUrl}$path';
+  }
+
+  static String _dioErrorCode(DioException e) {
+    final status = e.response?.statusCode;
+    if (status != null) return 'http_$status';
+    return switch (e.type) {
+      DioExceptionType.connectionTimeout ||
+      DioExceptionType.sendTimeout ||
+      DioExceptionType.receiveTimeout => 'network_timeout',
+      DioExceptionType.connectionError => 'network_unreachable',
+      _ => 'network_error',
+    };
+  }
+}
