@@ -43,6 +43,20 @@ class TmdbHttpFranchiseExecutor implements TmdbFranchiseExecutor {
     this.maxInferredItems = 12,
   }) : _dio = Dio(dio.options.copyWith(baseUrl: TmdbConfig.baseUrl)),
        _apiKeyProvider = apiKeyProvider ?? (() => TmdbConfig.apiKey) {
+    if (maxFallbackMovieDetails < 1) {
+      throw ArgumentError.value(
+        maxFallbackMovieDetails,
+        'maxFallbackMovieDetails',
+        'must be >= 1',
+      );
+    }
+    if (maxInferredItems < 1) {
+      throw ArgumentError.value(
+        maxInferredItems,
+        'maxInferredItems',
+        'must be >= 1',
+      );
+    }
     _dio.httpClientAdapter = dio.httpClientAdapter;
     _dio.interceptors.addAll(dio.interceptors);
   }

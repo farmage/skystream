@@ -136,6 +136,11 @@ class DiscoveryExecutionResult<T> {
   /// official catalog entity (e.g. a franchise lacking a TMDB Collection).
   final bool isInferred;
 
+  /// Diagnostic and informational metadata (e.g. collapsed genre groups,
+  /// unresolved genres, seed IDs, page counts). Never replaces [status],
+  /// [warnings], or [errorCode].
+  final Map<String, Object?> metadata;
+
   const DiscoveryExecutionResult._({
     required this.status,
     this.items = const [],
@@ -143,12 +148,14 @@ class DiscoveryExecutionResult<T> {
     this.warnings = const [],
     this.errorCode,
     this.isInferred = false,
+    this.metadata = const {},
   });
 
   factory DiscoveryExecutionResult.success(
     List<T> items, {
     List<String> warnings = const [],
     bool isInferred = false,
+    Map<String, Object?> metadata = const {},
   }) {
     if (items.isEmpty) {
       throw ArgumentError(
@@ -161,19 +168,25 @@ class DiscoveryExecutionResult<T> {
       items: List.unmodifiable(items),
       warnings: List.unmodifiable(warnings),
       isInferred: isInferred,
+      metadata: Map.unmodifiable(metadata),
     );
   }
 
-  factory DiscoveryExecutionResult.empty({List<String> warnings = const []}) {
+  factory DiscoveryExecutionResult.empty({
+    List<String> warnings = const [],
+    Map<String, Object?> metadata = const {},
+  }) {
     return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.empty,
       warnings: List.unmodifiable(warnings),
+      metadata: Map.unmodifiable(metadata),
     );
   }
 
   factory DiscoveryExecutionResult.ambiguous(
     List<EntityCandidate> candidates, {
     List<String> warnings = const [],
+    Map<String, Object?> metadata = const {},
   }) {
     if (candidates.length < 2) {
       throw ArgumentError(
@@ -184,15 +197,18 @@ class DiscoveryExecutionResult<T> {
       status: DiscoveryExecutionStatus.ambiguous,
       candidates: List.unmodifiable(candidates),
       warnings: List.unmodifiable(warnings),
+      metadata: Map.unmodifiable(metadata),
     );
   }
 
   factory DiscoveryExecutionResult.unresolved({
     List<String> warnings = const [],
+    Map<String, Object?> metadata = const {},
   }) {
     return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.unresolved,
       warnings: List.unmodifiable(warnings),
+      metadata: Map.unmodifiable(metadata),
     );
   }
 
@@ -200,6 +216,7 @@ class DiscoveryExecutionResult<T> {
     List<T> items, {
     List<String> warnings = const [],
     bool isInferred = false,
+    Map<String, Object?> metadata = const {},
   }) {
     if (items.isEmpty) {
       throw ArgumentError(
@@ -211,12 +228,14 @@ class DiscoveryExecutionResult<T> {
       items: List.unmodifiable(items),
       warnings: List.unmodifiable(warnings),
       isInferred: isInferred,
+      metadata: Map.unmodifiable(metadata),
     );
   }
 
   factory DiscoveryExecutionResult.failed(
     String errorCode, {
     List<String> warnings = const [],
+    Map<String, Object?> metadata = const {},
   }) {
     if (errorCode.trim().isEmpty) {
       throw ArgumentError(
@@ -227,6 +246,7 @@ class DiscoveryExecutionResult<T> {
       status: DiscoveryExecutionStatus.failed,
       warnings: List.unmodifiable(warnings),
       errorCode: errorCode.trim(),
+      metadata: Map.unmodifiable(metadata),
     );
   }
 }

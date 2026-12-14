@@ -28,6 +28,9 @@ class TmdbHttpPersonExecutor implements TmdbPersonExecutor {
     this.maxResults = 40,
   }) : _dio = Dio(dio.options.copyWith(baseUrl: TmdbConfig.baseUrl)),
        _apiKeyProvider = apiKeyProvider ?? (() => TmdbConfig.apiKey) {
+    if (maxResults < 1) {
+      throw ArgumentError.value(maxResults, 'maxResults', 'must be >= 1');
+    }
     _dio.httpClientAdapter = dio.httpClientAdapter;
     _dio.interceptors.addAll(dio.interceptors);
   }
