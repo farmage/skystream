@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import 'discovery_enums.dart';
+import 'media_identity.dart';
 
 /// Three-state wrapper used for PATCH operations on nullable and list fields.
 ///
@@ -598,7 +599,7 @@ class MediaSearchPlan {
   final PlanEntity entity;
   final PlanFilters filters;
   final PlanRecommendation recommendation;
-  final List<int> excludedIds;
+  final List<MediaIdentity> excludedIds;
   final bool needsClarification;
   final String? clarificationReason;
 
@@ -652,7 +653,10 @@ class MediaSearchPlan {
       recommendation: rawRec == null
           ? PlanRecommendation.empty
           : PlanRecommendation.fromJson(_requireMap(rawRec, 'recommendation')),
-      excludedIds: _parseIntList(json['excluded_ids'], field: 'excluded_ids'),
+      excludedIds: _parseIdentityList(
+        json['excluded_ids'],
+        field: 'excluded_ids',
+      ),
       needsClarification: rawNeedsClarification as bool? ?? false,
       clarificationReason: _parseOptionalString(json['clarification_reason']),
     );
@@ -666,7 +670,7 @@ class MediaSearchPlan {
     'entity': entity.toJson(),
     'filters': filters.toJson(),
     'recommendation': recommendation.toJson(),
-    'excluded_ids': excludedIds,
+    'excluded_ids': excludedIds.map((e) => e.toJson()).toList(),
     'needs_clarification': needsClarification,
     'clarification_reason': clarificationReason,
   };
@@ -690,7 +694,9 @@ class MediaSearchPlan {
         ? patch.sessionOperation.value!
         : SessionOperation.patch;
     final nextExcludedIds = patch.excludedIds.isPresent
-        ? List<int>.unmodifiable(patch.excludedIds.value ?? const <int>[])
+        ? List<MediaIdentity>.unmodifiable(
+            patch.excludedIds.value ?? const <MediaIdentity>[],
+          )
         : excludedIds;
     final nextNeedsClarification = patch.needsClarification.isPresent
         ? (patch.needsClarification.value ?? false)
@@ -781,7 +787,7 @@ class MediaSearchPlan {
       );
     }
 
-    if (excludedIds.any((id) => id <= 0)) {
+    if (excludedIds.any((id) => id.tmdbId <= 0)) {
       errors.add('excluded_ids must contain only positive TMDB IDs');
     }
 
@@ -909,7 +915,7 @@ class MediaSearchPlanPatch {
   final PlanEntityPatch? entity;
   final PlanFiltersPatch? filters;
   final PlanRecommendationPatch? recommendation;
-  final PatchValue<List<int>> excludedIds;
+  final PatchValue<List<MediaIdentity>> excludedIds;
   final PatchValue<bool> needsClarification;
   final PatchValue<String> clarificationReason;
 
@@ -955,8 +961,11 @@ class MediaSearchPlanPatch {
       excludedIds: json.containsKey('excluded_ids')
           ? PatchValue.value(
               json['excluded_ids'] == null
-                  ? const <int>[]
-                  : _parseIntList(json['excluded_ids'], field: 'excluded_ids'),
+                  ? const <MediaIdentity>[]
+                  : _parseIdentityList(
+                      json['excluded_ids'],
+                      field: 'excluded_ids',
+                    ),
             )
           : const PatchValue.absent(),
       needsClarification: json.containsKey('needs_clarification')
@@ -999,7 +1008,8 @@ class MediaSearchPlanPatch {
     if (entity != null) 'entity': entity!.toJson(),
     if (filters != null) 'filters': filters!.toJson(),
     if (recommendation != null) 'recommendation': recommendation!.toJson(),
-    if (excludedIds.isPresent) 'excluded_ids': excludedIds.value,
+    if (excludedIds.isPresent)
+      'excluded_ids': excludedIds.value?.map((e) => e.toJson()).toList(),
     if (needsClarification.isPresent)
       'needs_clarification': needsClarification.value,
     if (clarificationReason.isPresent)
@@ -1068,17 +1078,17 @@ List<String> _parseStringList(Object? raw, {required String field}) {
   return List.unmodifiable(result);
 }
 
-List<int> _parseIntList(Object? raw, {required String field}) {
+List<MediaIdentity> _parseIdentityList(Object? raw, {required String field}) {
   if (raw == null) return const [];
   if (raw is! List) {
     throw FormatException('"$field" must be a JSON array');
   }
-  final result = <int>[];
+  final result = <MediaIdentity>[];
   for (final item in raw) {
-    if (item is! int) {
-      throw FormatException('"$field" entries must be integers');
+    if (item is! Map) {
+      throw FormatException('"$field" entries must be MediaIdentity objects');
     }
-    result.add(item);
+    result.add(MediaIdentity.fromJson(Map<String, dynamic>.from(item)));
   }
   return List.unmodifiable(result);
 }

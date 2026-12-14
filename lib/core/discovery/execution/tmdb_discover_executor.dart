@@ -5,6 +5,7 @@ import '../../domain/entity/multimedia_item.dart';
 import '../data/canonical_genre_mappings.dart';
 import '../domain/discovery_enums.dart';
 import '../domain/discovery_locale.dart';
+import '../domain/media_identity.dart';
 import '../domain/media_search_plan.dart';
 import 'execution_contracts.dart';
 
@@ -16,7 +17,7 @@ abstract interface class TmdbDiscoverExecutor {
   Future<DiscoveryExecutionResult<MultimediaItem>> execute({
     required MediaSearchPlan plan,
     required DiscoveryLocale locale,
-    List<int> sessionExcludedIds = const [],
+    Set<MediaIdentity> sessionExcludedIds = const {},
     CancelToken? cancelToken,
   });
 }
@@ -65,7 +66,7 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
   Future<DiscoveryExecutionResult<MultimediaItem>> execute({
     required MediaSearchPlan plan,
     required DiscoveryLocale locale,
-    List<int> sessionExcludedIds = const [],
+    Set<MediaIdentity> sessionExcludedIds = const {},
     CancelToken? cancelToken,
   }) async {
     // C4.1-02: Discover executor only handles filter_search plans.
@@ -98,7 +99,10 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
       return DiscoveryExecutionResult.failed('tmdb_api_key_missing');
     }
 
-    final excludedIds = <int>{...sessionExcludedIds, ...plan.excludedIds};
+    final excludedIds = <MediaIdentity>{
+      ...sessionExcludedIds,
+      ...plan.excludedIds,
+    };
     final warnings = <String>[];
     final collapsedGroups = <List<String>>[];
     final unresolvedGenres = <String>{};
@@ -113,7 +117,7 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
     };
 
     final entries = <({MultimediaItem item, double popularity, int index})>[];
-    final seenKeys = <(MultimediaContentType, int)>{};
+    final seenKeys = <MediaIdentity>{};
     var catalogsAttempted = 0;
     var catalogsSkippedForUnsupportedGenres = 0;
     var hadPartialCatalogDegradation = false;
@@ -226,13 +230,13 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
         for (final raw in rawResults) {
           final id = raw['id'];
           if (id is! int || id <= 0) continue;
-          if (excludedIds.contains(id)) continue;
 
           final contentType = isMovie
               ? MultimediaContentType.movie
               : MultimediaContentType.series;
-          final dedupeKey = (contentType, id);
-          if (!seenKeys.add(dedupeKey)) continue;
+          final identity = MediaIdentity(contentType: contentType, tmdbId: id);
+          if (excludedIds.contains(identity)) continue;
+          if (!seenKeys.add(identity)) continue;
 
           final normalized = <String, dynamic>{
             ...raw,

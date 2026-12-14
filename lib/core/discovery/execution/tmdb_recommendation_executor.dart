@@ -5,6 +5,7 @@ import '../../domain/entity/multimedia_item.dart';
 import '../data/canonical_genre_mappings.dart';
 import '../domain/discovery_enums.dart';
 import '../domain/discovery_locale.dart';
+import '../domain/media_identity.dart';
 import '../domain/media_search_plan.dart';
 import 'execution_contracts.dart';
 import 'tmdb_discover_executor.dart';
@@ -21,7 +22,7 @@ abstract interface class TmdbRecommendationExecutor {
   Future<DiscoveryExecutionResult<MultimediaItem>> execute({
     required MediaSearchPlan plan,
     required DiscoveryLocale locale,
-    List<int> sessionExcludedIds = const [],
+    Set<MediaIdentity> sessionExcludedIds = const {},
     CancelToken? cancelToken,
   });
 }
@@ -36,6 +37,13 @@ class _ResolvedSeed {
     required this.tmdbId,
     required this.mediaType,
   });
+
+  MediaIdentity get identity => MediaIdentity(
+    contentType: mediaType == 'tv'
+        ? MultimediaContentType.series
+        : MultimediaContentType.movie,
+    tmdbId: tmdbId,
+  );
 }
 
 /// Default HTTP implementation of [TmdbRecommendationExecutor] backed by TMDB v3.
@@ -85,7 +93,7 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
   Future<DiscoveryExecutionResult<MultimediaItem>> execute({
     required MediaSearchPlan plan,
     required DiscoveryLocale locale,
-    List<int> sessionExcludedIds = const [],
+    Set<MediaIdentity> sessionExcludedIds = const {},
     CancelToken? cancelToken,
   }) async {
     if (plan.intent != SearchIntent.recommendation) {
@@ -214,16 +222,16 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
 
     // Step 2: Fetch /recommendations (and /similar fallback if insufficient)
     // for each verified seed, tracking provenance per item.
-    final excludedIds = <int>{
+    final excludedIds = <MediaIdentity>{
       ...sessionExcludedIds,
       ...plan.excludedIds,
-      for (final s in resolvedSeeds) s.tmdbId,
+      for (final s in resolvedSeeds) s.identity,
     };
 
     final sourcesUsed = <String>{};
-    final itemsByKey = <(MultimediaContentType, int), MultimediaItem>{};
-    final scoreByKey = <(MultimediaContentType, int), double>{};
-    final provenanceByKey = <(MultimediaContentType, int), List<int>>{};
+    final itemsByKey = <MediaIdentity, MultimediaItem>{};
+    final scoreByKey = <MediaIdentity, double>{};
+    final provenanceByKey = <MediaIdentity, List<MediaIdentity>>{};
     var seedEndpointFailures = 0;
 
     // C4.2-03: Align genre filter semantics strictly with TmdbDiscoverExecutor.
@@ -437,21 +445,22 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         if (provCmp != 0) return provCmp;
         final scoreCmp = scoreByKey[b]!.compareTo(scoreByKey[a]!);
         if (scoreCmp != 0) return scoreCmp;
-        return a.$2.compareTo(b.$2);
+        return a.tmdbId.compareTo(b.tmdbId);
       });
 
     final cappedKeys = keys.length > maxResults
         ? keys.sublist(0, maxResults)
         : keys;
     final items = [for (final k in cappedKeys) itemsByKey[k]!];
-    final provenanceMap = <String, List<int>>{
+    final provenanceMap = <String, List<String>>{
       for (final k in cappedKeys)
-        '${k.$1 == MultimediaContentType.series ? 'tv' : 'movie'}:${k.$2}':
-            List<int>.unmodifiable(provenanceByKey[k]!),
+        k.wireKey: List<String>.unmodifiable([
+          for (final seedId in provenanceByKey[k]!) seedId.wireKey,
+        ]),
     };
     final finalMetadata = <String, Object?>{
       ...metadata,
-      'item_provenance': Map<String, List<int>>.unmodifiable(provenanceMap),
+      'item_provenance': Map<String, List<String>>.unmodifiable(provenanceMap),
     };
 
     final isPartial =
@@ -611,19 +620,18 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
     required _ResolvedSeed seed,
     required MediaSearchPlan plan,
     required DiscoveryLocale locale,
-    required Set<int> excludedIds,
+    required Set<MediaIdentity> excludedIds,
     required GenreBatchResolution? movieGenreBatch,
     required GenreBatchResolution? tvGenreBatch,
-    required Map<(MultimediaContentType, int), MultimediaItem> itemsByKey,
-    required Map<(MultimediaContentType, int), double> scoreByKey,
-    required Map<(MultimediaContentType, int), List<int>> provenanceByKey,
+    required Map<MediaIdentity, MultimediaItem> itemsByKey,
+    required Map<MediaIdentity, double> scoreByKey,
+    required Map<MediaIdentity, List<MediaIdentity>> provenanceByKey,
   }) {
     var accepted = 0;
 
     for (final raw in rawList) {
       final id = raw['id'];
       if (id is! int || id <= 0) continue;
-      if (excludedIds.contains(id)) continue;
 
       final mediaType =
           (raw['media_type'] as String?)?.trim().toLowerCase() ??
@@ -631,6 +639,12 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
       if (mediaType != 'movie' && mediaType != 'tv') continue;
       if (plan.target == MediaTarget.movie && mediaType != 'movie') continue;
       if (plan.target == MediaTarget.tv && mediaType != 'tv') continue;
+
+      final contentType = mediaType == 'tv'
+          ? MultimediaContentType.series
+          : MultimediaContentType.movie;
+      final key = MediaIdentity(contentType: contentType, tmdbId: id);
+      if (excludedIds.contains(key)) continue;
 
       if (!_passesPlanFilters(
         raw: raw,
@@ -642,14 +656,9 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         continue;
       }
 
-      final contentType = mediaType == 'tv'
-          ? MultimediaContentType.series
-          : MultimediaContentType.movie;
-      final key = (contentType, id);
-
-      final prov = provenanceByKey.putIfAbsent(key, () => <int>[]);
-      if (!prov.contains(seed.tmdbId)) {
-        prov.add(seed.tmdbId);
+      final prov = provenanceByKey.putIfAbsent(key, () => <MediaIdentity>[]);
+      if (!prov.contains(seed.identity)) {
+        prov.add(seed.identity);
       }
 
       if (!itemsByKey.containsKey(key)) {

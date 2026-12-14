@@ -399,7 +399,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
       // Strip any model-invented `excluded_ids` — application owns TMDB IDs.
       final sanitized = <String, dynamic>{
         ...decoded,
-        'excluded_ids': const <int>[],
+        'excluded_ids': const <Map<String, dynamic>>[],
       };
       final plan = MediaSearchPlan.fromJson(sanitized);
       final validation = plan.validateAgainstSession(

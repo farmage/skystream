@@ -120,13 +120,20 @@ void main() {
           region: 'ES',
           sortPreference: 'vote_average.desc',
         ),
-        excludedIds: [999],
+        excludedIds: [
+          MediaIdentity(contentType: MultimediaContentType.movie, tmdbId: 999),
+        ],
       );
 
       final resAll = await exec.execute(
         plan: planAll,
         locale: esLocale,
-        sessionExcludedIds: const [438631],
+        sessionExcludedIds: {
+          const MediaIdentity(
+            contentType: MultimediaContentType.movie,
+            tmdbId: 438631,
+          ),
+        },
       );
 
       expect(resAll.status, DiscoveryExecutionStatus.success);
@@ -422,6 +429,31 @@ void main() {
       expect(res.items.length, 2);
       expect(res.items[0].contentType, MultimediaContentType.series);
       expect(res.items[1].contentType, MultimediaContentType.movie);
+
+      final typedExclRes =
+          await TmdbHttpDiscoverExecutor(
+            dio: dio,
+            apiKeyProvider: () => 'k',
+          ).execute(
+            plan: const MediaSearchPlan(
+              intent: SearchIntent.filterSearch,
+              target: MediaTarget.both,
+              filters: PlanFilters(genreConcepts: ['comedy']),
+            ),
+            locale: esLocale,
+            sessionExcludedIds: {
+              const MediaIdentity(
+                contentType: MultimediaContentType.movie,
+                tmdbId: 500,
+              ),
+            },
+          );
+      expect(typedExclRes.items.length, 1);
+      expect(
+        typedExclRes.items.single.contentType,
+        MultimediaContentType.series,
+      );
+      expect(typedExclRes.items.single.tmdbId, 500);
 
       // HTTP 429 rate limit -> failed('http_429')
       final rateLimitedDio = Dio()

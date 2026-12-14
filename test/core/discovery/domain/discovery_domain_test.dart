@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:skystream/core/discovery/domain/domain.dart';
+import 'package:skystream/core/domain/entity/multimedia_item.dart';
 
 void main() {
   group('Discovery enums', () {
@@ -128,7 +129,10 @@ void main() {
           'mood_concepts': ['cerebral'],
           'keyword_concepts': ['space_travel'],
         },
-        'excluded_ids': [157336, 27205],
+        'excluded_ids': [
+          {'content_type': 'movie', 'tmdb_id': 157336},
+          {'content_type': 'series', 'tmdb_id': 27205},
+        ],
         'needs_clarification': false,
         'clarification_reason': null,
       };
@@ -197,14 +201,40 @@ void main() {
           moodConcepts: List.generate(9, (i) => 'm$i'),
           keywordConcepts: List.generate(11, (i) => 'k$i'),
         ),
-        excludedIds: const [10, 0, -3],
         needsClarification: true,
         clarificationReason: 'Multiple franchises match query',
       );
 
       final result = invalid.validate();
       expect(result.isValid, isFalse);
-      expect(result.errors.length, 8);
+      expect(result.errors.length, 7);
+
+      // MediaIdentity runtime validation prevents non-positive IDs and unknown types
+      expect(
+        () => MediaIdentity.create(
+          contentType: MultimediaContentType.movie,
+          tmdbId: 0,
+        ),
+        throwsArgumentError,
+      );
+      expect(
+        () => MediaIdentity.fromJson(const {
+          'content_type': 'podcast',
+          'tmdb_id': 42,
+        }),
+        throwsFormatException,
+      );
+      const movie603 = MediaIdentity(
+        contentType: MultimediaContentType.movie,
+        tmdbId: 603,
+      );
+      const series603 = MediaIdentity(
+        contentType: MultimediaContentType.series,
+        tmdbId: 603,
+      );
+      expect(movie603, isNot(equals(series603)));
+      expect(MediaIdentity.fromJson(movie603.toJson()), movie603);
+      expect(MediaIdentity.fromJson(series603.toJson()), series603);
       expect(invalid.blocksExecution, isTrue);
     });
 
@@ -296,7 +326,9 @@ void main() {
         moodConcepts: ['intense'],
         keywordConcepts: ['dystopia'],
       ),
-      excludedIds: [76341],
+      excludedIds: [
+        MediaIdentity(contentType: MultimediaContentType.movie, tmdbId: 76341),
+      ],
     );
 
     test('absent fields keep existing values, explicit null clears nullable fields', () {
@@ -322,7 +354,9 @@ void main() {
       expect(updated.filters.originalLanguage, 'en');
       expect(updated.recommendation.seedEntities.length, 1);
       expect(updated.recommendation.moodConcepts, ['intense']);
-      expect(updated.excludedIds, [76341]);
+      expect(updated.excludedIds, const [
+        MediaIdentity(contentType: MultimediaContentType.movie, tmdbId: 76341),
+      ]);
     });
 
     test('arrays: absent preserves, empty [] clears, non-empty replaces without merging', () {
@@ -396,11 +430,23 @@ void main() {
       queryLanguage: 'es',
       metadataLanguage: 'es-ES',
     );
+    const id101 = MediaIdentity(
+      contentType: MultimediaContentType.movie,
+      tmdbId: 101,
+    );
+    const id102 = MediaIdentity(
+      contentType: MultimediaContentType.series,
+      tmdbId: 102,
+    );
+    const id501 = MediaIdentity(
+      contentType: MultimediaContentType.movie,
+      tmdbId: 501,
+    );
     const initialPlan = MediaSearchPlan(
       intent: SearchIntent.recommendation,
       target: MediaTarget.movie,
       filters: PlanFilters(genreConcepts: ['science_fiction'], yearFrom: 2020),
-      excludedIds: [501],
+      excludedIds: [id501],
     );
 
     test('handles NEW, PATCH, REPLACE, RESET, plan-vs-session exclusions (C1-03), and locale isolation (C1-04)', () {
@@ -414,21 +460,19 @@ void main() {
       expect(session.validate().isValid, isTrue);
 
       session = session
-          .recordShownResults([101, 102, 101])
-          .recordSelectedResult(102)
-          .excludeResults([101]);
-      expect(session.previousResultIds, [101, 102]);
-      expect(session.selectedResultIds, [102]);
-      expect(session.excludedResultIds, [101]);
-      expect(session.effectiveExcludedIds, [101, 501]);
+          .recordShownResults(const [id101, id102, id101])
+          .recordSelectedResult(id102)
+          .excludeResults(const [id101]);
+      expect(session.previousResultIds, const [id101, id102]);
+      expect(session.selectedResultIds, const [id102]);
+      expect(session.excludedResultIds, const [id101]);
+      expect(session.effectiveExcludedIds, {id101, id501});
 
-      // PATCH updates plan-scoped excluded_ids: [] clears plan exclusions
-      // without erasing accumulated user history in excludedResultIds (C1-03).
       final clearPlanExclusionsPatch = MediaSearchPlanPatch.fromJson(const {
         'session_operation': 'patch',
         'target': 'tv',
         'filters': {'minimum_rating': 7.5},
-        'excluded_ids': <int>[],
+        'excluded_ids': <Object>[],
       });
       session = session.applyPatch(clearPlanExclusionsPatch);
       expect(session.turnCount, 2);
@@ -436,10 +480,9 @@ void main() {
       expect(session.activePlan!.filters.genreConcepts, ['science_fiction']);
       expect(session.activePlan!.filters.minimumRating, 7.5);
       expect(session.activePlan!.excludedIds, isEmpty);
-      expect(session.excludedResultIds, [101]);
-      expect(session.effectiveExcludedIds, [101]);
+      expect(session.excludedResultIds, const [id101]);
+      expect(session.effectiveExcludedIds, {id101});
 
-      // REPLACE swaps task within same session (keeps turnCount & user exclusions)
       const replacementPlan = MediaSearchPlan(
         intent: SearchIntent.franchiseSearch,
         target: MediaTarget.movie,
@@ -450,7 +493,7 @@ void main() {
       expect(session.turnCount, 3);
       expect(session.activePlan!.intent, SearchIntent.franchiseSearch);
       expect(session.activePlan!.filters.genreConcepts, isEmpty);
-      expect(session.excludedResultIds, [101]);
+      expect(session.excludedResultIds, const [id101]);
       expect(session.locale, ruLocale);
 
       // JSON round-trip of full session state
@@ -513,17 +556,23 @@ void main() {
       );
       expect(zeroWithPlan.validate().isValid, isFalse);
 
-      final badIds = DiscoverySessionState.fromJson(const {
+      final dupIds = DiscoverySessionState.fromJson(const {
         'active_plan': null,
         'locale': null,
-        'previous_result_ids': [0, -10, 5, 5],
-        'selected_result_ids': [-1],
-        'excluded_result_ids': [42, 42],
+        'previous_result_ids': [
+          {'content_type': 'movie', 'tmdb_id': 5},
+          {'content_type': 'movie', 'tmdb_id': 5},
+        ],
+        'selected_result_ids': <Object>[],
+        'excluded_result_ids': [
+          {'content_type': 'series', 'tmdb_id': 42},
+          {'content_type': 'series', 'tmdb_id': 42},
+        ],
         'turn_count': 0,
       });
-      final validation = badIds.validate();
+      final validation = dupIds.validate();
       expect(validation.isValid, isFalse);
-      expect(validation.errors.length, 5);
+      expect(validation.errors.length, 2);
 
       const activeWithoutLocale = DiscoverySessionState(
         activePlan: initialPlan,

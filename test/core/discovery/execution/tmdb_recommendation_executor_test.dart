@@ -142,11 +142,21 @@ void main() {
         ),
       );
 
-      final result = await TmdbHttpRecommendationExecutor(
-        dio: dio,
-        apiKeyProvider: () => 'k',
-        minResultsPerSeed: 3,
-      ).execute(plan: plan, locale: locale, sessionExcludedIds: const [329865]);
+      final result =
+          await TmdbHttpRecommendationExecutor(
+            dio: dio,
+            apiKeyProvider: () => 'k',
+            minResultsPerSeed: 3,
+          ).execute(
+            plan: plan,
+            locale: locale,
+            sessionExcludedIds: {
+              const MediaIdentity(
+                contentType: MultimediaContentType.movie,
+                tmdbId: 329865,
+              ),
+            },
+          );
 
       expect(result.status, DiscoveryExecutionStatus.success);
       expect(calledPaths, [
@@ -161,9 +171,9 @@ void main() {
         'similar',
       ]);
       final provenance =
-          result.metadata['item_provenance'] as Map<String, List<int>>;
-      expect(provenance['movie:286217'], [157336]);
-      expect(provenance['movie:49047'], [157336]);
+          result.metadata['item_provenance'] as Map<String, List<String>>;
+      expect(provenance['movie:286217'], ['movie:157336']);
+      expect(provenance['movie:49047'], ['movie:157336']);
     });
 
     test('returns ambiguous when sole seed has multiple exact candidates, and partial when 1 of 2 seeds is ambiguous', () async {
