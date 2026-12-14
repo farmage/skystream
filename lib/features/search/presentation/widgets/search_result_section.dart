@@ -7,8 +7,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:skystream/core/utils/responsive_breakpoints.dart';
 
 import 'package:skystream/core/extensions/extension_manager.dart';
+import 'package:cached_network_image/cached_network_image.dart';
 import 'package:skystream/core/domain/entity/multimedia_item.dart';
 import 'package:skystream/core/router/app_router.dart';
+import 'package:skystream/core/services/hdrezka_collections_service.dart';
 import 'package:skystream/core/utils/image_fallbacks.dart';
 import 'package:skystream/shared/widgets/desktop_scroll_wrapper.dart';
 import 'package:skystream/shared/widgets/multimedia_card.dart';
@@ -22,6 +24,8 @@ class SearchResultSection extends ConsumerStatefulWidget {
   final String providerName;
   final String providerId;
   final List<MultimediaItem> results;
+  final List<HdrezkaCollection> collections;
+  final void Function(HdrezkaCollection collection)? onCollectionTap;
   final String? subtitle;
   final String? actionLabel;
   final VoidCallback? onAction;
@@ -39,6 +43,8 @@ class SearchResultSection extends ConsumerStatefulWidget {
     required this.providerName,
     required this.providerId,
     required this.results,
+    this.collections = const [],
+    this.onCollectionTap,
     this.subtitle,
     this.actionLabel,
     this.onAction,
@@ -67,7 +73,9 @@ class _SearchResultSectionState extends ConsumerState<SearchResultSection> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.results.isEmpty) return const SizedBox.shrink();
+    if (widget.results.isEmpty && widget.collections.isEmpty) {
+      return const SizedBox.shrink();
+    }
 
     final isLarge = context.isTabletOrLarger;
     // Matching MediaHorizontalList/ContinueWatchingSection dimensions
@@ -142,64 +150,90 @@ class _SearchResultSectionState extends ConsumerState<SearchResultSection> {
           ),
         ),
 
-        SizedBox(
-          height: listHeight,
-          child: DesktopScrollWrapper(
-            controller: _scrollController,
-            child: Builder(
-              builder: (context) {
-                final double cardWidth = isLarge ? 200.0 : 130.0;
-                final double spacing = isLarge ? 24.0 : 12.0;
-
-                return ListView.builder(
-                  controller: _scrollController,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  scrollDirection: Axis.horizontal,
-                  itemCount: widget.results.length,
-                  itemExtent: cardWidth + spacing,
-                  clipBehavior: Clip.none,
-                  itemBuilder: (context, rIndex) {
-                    final item = widget.results[rIndex];
-                    final uniqueTag =
-                        'search_${widget.providerId}_${item.url}_$rIndex';
-
-                    return Padding(
-                      padding: EdgeInsets.only(right: spacing),
-                      child: BouncyEntryAnimation(
-                        delay: Duration(milliseconds: rIndex * 50),
-                        child: MultimediaCard(
-                          key: ValueKey(item.url),
-                          imageUrl: AppImageFallbacks.poster(
-                            item.posterUrl,
-                            label: item.title,
-                          ),
-                          title: item.title,
-                          heroTag: uniqueTag,
-                          year: item.year,
-                          ratings: item.cardRatings,
-                          itemUrl: item.url,
-                          focusNode: rIndex == 0
-                              ? widget.firstCardFocusNode
-                              : null,
-                          onTap: () {
-                            final source = widget.source;
-                            if (source != null) {
-                              unawaited(source.open(context, item));
-                              return;
-                            }
-                            DetailsRoute(
-                              $extra: DetailsRouteExtra(item: item),
-                            ).push<void>(context);
-                          },
-                        ),
-                      ),
-                    );
-                  },
-                );
-              },
+        if (widget.collections.isNotEmpty) ...[
+          Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: SizedBox(
+              height: isLarge ? 72.0 : 62.0,
+              child: ListView.separated(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                scrollDirection: Axis.horizontal,
+                itemCount: widget.collections.length,
+                separatorBuilder: (_, _) => SizedBox(width: isLarge ? 14 : 10),
+                itemBuilder: (context, cIndex) {
+                  final collection = widget.collections[cIndex];
+                  return _CollectionBannerCard(
+                    collection: collection,
+                    isLarge: isLarge,
+                    focusNode: cIndex == 0 ? widget.firstCardFocusNode : null,
+                    onTap: () => widget.onCollectionTap?.call(collection),
+                  );
+                },
+              ),
             ),
           ),
-        ),
+        ],
+
+        if (widget.results.isNotEmpty)
+          SizedBox(
+            height: listHeight,
+            child: DesktopScrollWrapper(
+              controller: _scrollController,
+              child: Builder(
+                builder: (context) {
+                  final double cardWidth = isLarge ? 200.0 : 130.0;
+                  final double spacing = isLarge ? 24.0 : 12.0;
+
+                  return ListView.builder(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    scrollDirection: Axis.horizontal,
+                    itemCount: widget.results.length,
+                    itemExtent: cardWidth + spacing,
+                    clipBehavior: Clip.none,
+                    itemBuilder: (context, rIndex) {
+                      final item = widget.results[rIndex];
+                      final uniqueTag =
+                          'search_${widget.providerId}_${item.url}_$rIndex';
+
+                      return Padding(
+                        padding: EdgeInsets.only(right: spacing),
+                        child: BouncyEntryAnimation(
+                          delay: Duration(milliseconds: rIndex * 50),
+                          child: MultimediaCard(
+                            key: ValueKey(item.url),
+                            imageUrl: AppImageFallbacks.poster(
+                              item.posterUrl,
+                              label: item.title,
+                            ),
+                            title: item.title,
+                            heroTag: uniqueTag,
+                            year: item.year,
+                            ratings: item.cardRatings,
+                            itemUrl: item.url,
+                            focusNode:
+                                rIndex == 0 && widget.collections.isEmpty
+                                ? widget.firstCardFocusNode
+                                : null,
+                            onTap: () {
+                              final source = widget.source;
+                              if (source != null) {
+                                unawaited(source.open(context, item));
+                                return;
+                              }
+                              DetailsRoute(
+                                $extra: DetailsRouteExtra(item: item),
+                              ).push<void>(context);
+                            },
+                          ),
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -239,4 +273,144 @@ class _SearchResultSectionState extends ConsumerState<SearchResultSection> {
       ),
     );
   }
+}
+
+
+class _CollectionBannerCard extends StatefulWidget {
+  final HdrezkaCollection collection;
+  final bool isLarge;
+  final FocusNode? focusNode;
+  final VoidCallback onTap;
+
+  const _CollectionBannerCard({
+    required this.collection,
+    required this.isLarge,
+    this.focusNode,
+    required this.onTap,
+  });
+
+  @override
+  State<_CollectionBannerCard> createState() => _CollectionBannerCardState();
+}
+
+class _CollectionBannerCardState extends State<_CollectionBannerCard> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final thumbWidth = widget.isLarge ? 108.0 : 88.0;
+    final cardWidth = widget.isLarge ? 420.0 : 300.0;
+
+    return SizedBox(
+      width: cardWidth,
+      child: Material(
+        color: _focused
+            ? theme.colorScheme.primaryContainer.withValues(alpha: 0.45)
+            : theme.colorScheme.surfaceContainerHigh.withValues(alpha: 0.85),
+        borderRadius: BorderRadius.circular(12),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          focusNode: widget.focusNode,
+          onFocusChange: (focused) {
+            if (_focused != focused) setState(() => _focused = focused);
+          },
+          onTap: widget.onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: _focused
+                    ? theme.colorScheme.primary
+                    : theme.colorScheme.outlineVariant.withValues(alpha: 0.35),
+                width: _focused ? 2 : 1,
+              ),
+            ),
+            child: Row(
+              children: [
+                SizedBox(
+                  width: thumbWidth,
+                  height: double.infinity,
+                  child: widget.collection.coverUrl.isNotEmpty
+                      ? CachedNetworkImage(
+                          imageUrl: widget.collection.coverUrl,
+                          fit: BoxFit.cover,
+                          errorWidget: (_, _, _) => _fallbackThumb(theme),
+                        )
+                      : _fallbackThumb(theme),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          widget.collection.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: widget.isLarge ? 14 : 13,
+                            fontWeight: FontWeight.w600,
+                            color: theme.colorScheme.onSurface,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.collections_bookmark_rounded,
+                              size: 13,
+                              color: theme.colorScheme.primary,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                widget.collection.count > 0
+                                    ? 'HDRezka · ${widget.collection.count}'
+                                    : 'HDRezka Collection',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: Icon(
+                    Icons.chevron_right_rounded,
+                    size: 20,
+                    color: _focused
+                        ? theme.colorScheme.primary
+                        : theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _fallbackThumb(ThemeData theme) => Container(
+    color: theme.colorScheme.surfaceContainerHighest,
+    alignment: Alignment.center,
+    child: Icon(
+      Icons.collections_bookmark_rounded,
+      color: theme.colorScheme.primary,
+      size: 24,
+    ),
+  );
 }

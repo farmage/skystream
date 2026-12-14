@@ -17,6 +17,8 @@ import '../../../../core/network/clearance/site_checks.dart';
 import '../../../../core/config/gemini_config.dart';
 import '../../../../core/nuvio/data/nuvio_repository.dart';
 import '../../../../core/services/gemini_discovery_service.dart';
+import '../../../../core/services/hdrezka_collections_service.dart';
+import '../../../../core/storage/extension_repository.dart';
 import '../../explore/data/explore_tmdb_provider.dart';
 import '../domain/search_fold.dart';
 import 'search_sources.dart';
@@ -29,6 +31,7 @@ class ProviderSearchResult {
   final String providerId;
   final String providerName;
   final List<MultimediaItem> results;
+  final List<HdrezkaCollection> collections;
   final String? subtitle;
   final String? error;
 
@@ -43,6 +46,7 @@ class ProviderSearchResult {
     required this.providerId,
     required this.providerName,
     required this.results,
+    this.collections = const [],
     this.subtitle,
     this.error,
     SearchSourceKind? kind,
@@ -591,10 +595,13 @@ Stream<SearchAggregateState> searchAllProviders(
             return;
           }
 
+          final geminiCollections = provider is GeminiSearcher
+              ? (provider.lastResult?.collections ?? const <HdrezkaCollection>[])
+              : const <HdrezkaCollection>[];
           // Only add to state when there are actual results — empty entries
           // grow the list, force larger List.from() copies in doEmit, and
           // cause needless ListView rebuilds for no visual change.
-          if (filtered.isNotEmpty) {
+          if (filtered.isNotEmpty || geminiCollections.isNotEmpty) {
             // A search again replaces what the extension found before.
             results.removeWhere((r) => r.providerId == provider.packageName);
             empty.remove(provider.packageName);
@@ -605,6 +612,7 @@ Stream<SearchAggregateState> searchAllProviders(
               providerId: provider.packageName,
               providerName: provider.name,
               results: filtered,
+              collections: geminiCollections,
               subtitle: (geminiSummary != null && geminiSummary.isNotEmpty)
                   ? geminiSummary
                   : null,
@@ -740,10 +748,59 @@ class SearchFilterNotifier extends _$SearchFilterNotifier {
   void set(SearchFilter filter) => state = filter;
 }
 
+/// Session-scoped HDRezka collections service using the user's configured
+/// HDRezka extension mirror (falling back to the default HDRezka mirror).
+final hdrezkaCollectionsServiceProvider = Provider<HdrezkaCollectionsService>((
+  ref,
+) {
+  return HdrezkaCollectionsService(
+    baseUrlResolver: () {
+      try {
+        final extRepo = ref.read(extensionRepositoryProvider);
+        final saved = extRepo.getExtensionData(
+          '${HdrezkaCollectionsService.hdrezkaProviderId}:mirror_url',
+        );
+        if (saved != null && saved.trim().isNotEmpty) {
+          return saved;
+        }
+      } catch (_) {}
+      try {
+        final providers = ref
+            .read(extensionManagerProvider.notifier)
+            .getAllProviders();
+        for (final p in providers) {
+          if (p.packageName == HdrezkaCollectionsService.hdrezkaProviderId ||
+              p.name.toLowerCase().contains('hdrezka')) {
+            if (p.mainUrl.trim().isNotEmpty) {
+              return p.mainUrl;
+            }
+          }
+        }
+      } catch (_) {}
+      return HdrezkaCollectionsService.defaultBaseUrl;
+    },
+    cookieResolver: () {
+      try {
+        return ref
+                .read(extensionRepositoryProvider)
+                .getExtensionData(
+                  '${HdrezkaCollectionsService.hdrezkaProviderId}:cookie',
+                ) ??
+            '';
+      } catch (_) {
+        return '';
+      }
+    },
+  );
+});
+
 /// Session-scoped Gemini discovery service that retains multi-turn
 /// conversation history in memory while the app is running.
 final geminiDiscoveryServiceProvider = Provider<GeminiDiscoveryService>((ref) {
-  return GeminiDiscoveryService(tmdb: ref.read(tmdbServiceProvider));
+  return GeminiDiscoveryService(
+    tmdb: ref.read(tmdbServiceProvider),
+    collectionsService: ref.read(hdrezkaCollectionsServiceProvider),
+  );
 });
 
 @Riverpod(keepAlive: true)

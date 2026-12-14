@@ -9,6 +9,7 @@ import '../../../core/extensions/extension_manager.dart';
 import '../../../core/services/gemini_discovery_service.dart';
 import '../../../core/utils/layout_constants.dart';
 import '../../../core/utils/responsive_breakpoints.dart';
+import 'hdrezka_collection_screen.dart';
 import 'search_history_provider.dart';
 import 'search_provider.dart';
 import 'search_sources.dart';
@@ -656,11 +657,13 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
     return searchResultsAsync.when(
       data: (state) {
-        final allResults = state.results.expand((e) => e.results).toList();
+        final hasAnyContent = state.results.any(
+          (e) => e.results.isNotEmpty || e.collections.isNotEmpty,
+        );
 
-        if (allResults.isEmpty && !state.isLoading) {
+        if (!hasAnyContent && !state.isLoading) {
           return _buildEmptyState(context);
-        } else if (allResults.isEmpty && state.isLoading) {
+        } else if (!hasAnyContent && state.isLoading) {
           return const Center(child: AppLoadingIndicator());
         }
 
@@ -685,6 +688,17 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                 providerName: pResult.providerName,
                 providerId: pResult.providerId,
                 results: pResult.results,
+                collections: pResult.collections,
+                onCollectionTap: (collection) {
+                  unawaited(
+                    Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            HdrezkaCollectionScreen(collection: collection),
+                      ),
+                    ),
+                  );
+                },
                 subtitle: pResult.subtitle,
                 actionLabel: isGemini && turnCount > 0
                     ? 'New chat ($turnCount)'

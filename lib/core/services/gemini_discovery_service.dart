@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../config/gemini_config.dart';
 import '../domain/entity/multimedia_item.dart';
 import '../logger/app_logger.dart';
+import 'hdrezka_collections_service.dart';
 import 'tmdb_service.dart';
 
 /// A single structured movie/TV recommendation produced by Gemini.
@@ -48,11 +49,13 @@ class GeminiDiscoveryTurn {
   final String query;
   final String summary;
   final List<GeminiRecommendation> recommendations;
+  final List<String> collectionIds;
 
   const GeminiDiscoveryTurn({
     required this.query,
     required this.summary,
     required this.recommendations,
+    this.collectionIds = const [],
   });
 
   /// Compact JSON representation sent back as the `model` turn in multi-turn
@@ -62,17 +65,20 @@ class GeminiDiscoveryTurn {
     'is_discovery': true,
     'is_follow_up': false,
     'summary': summary,
+    'collection_ids': collectionIds,
     'recommendations': recommendations.map((r) => r.toHistoryJson()).toList(),
   });
 }
 
-/// Result of a Gemini AI discovery query, resolved to real TMDB cards.
+/// Result of a Gemini AI discovery query, resolved to real TMDB cards and
+/// optionally matched curated HDRezka collections.
 class GeminiDiscoveryResult {
   final bool isDiscovery;
   final bool isFollowUp;
   final String summary;
   final List<GeminiRecommendation> recommendations;
   final List<MultimediaItem> items;
+  final List<HdrezkaCollection> collections;
 
   const GeminiDiscoveryResult({
     this.isDiscovery = false,
@@ -80,6 +86,7 @@ class GeminiDiscoveryResult {
     required this.summary,
     required this.recommendations,
     required this.items,
+    this.collections = const [],
   });
 }
 
@@ -91,9 +98,11 @@ class GeminiDiscoveryResult {
 class GeminiDiscoveryService {
   GeminiDiscoveryService({
     required TmdbService tmdb,
+    HdrezkaCollectionsService? collectionsService,
     Dio? dio,
     this.maxHistoryTurns = 8,
   }) : _tmdb = tmdb,
+       _collections = collectionsService,
        _dio =
            dio ??
            Dio(
@@ -105,6 +114,7 @@ class GeminiDiscoveryService {
            );
 
   final TmdbService _tmdb;
+  final HdrezkaCollectionsService? _collections;
   final Dio _dio;
   final int maxHistoryTurns;
 
@@ -168,11 +178,23 @@ class GeminiDiscoveryService {
 
     final historySnapshot = List<GeminiDiscoveryTurn>.from(_history);
 
+    // Load the cached HDRezka collections catalog (fast in-memory hit after
+    // first fetch; fails silently so discovery still works if mirror is down).
+    final catalog = _collections != null
+        ? await _collections
+              .getAllCollections(cancelToken: cancelToken)
+              .catchError((Object _) => const <HdrezkaCollection>[])
+        : const <HdrezkaCollection>[];
+    final catalogById = <String, HdrezkaCollection>{
+      for (final c in catalog) c.id: c,
+    };
+
     final rawJson = await _requestStructuredRecommendations(
       apiKey: apiKey,
       query: cleanQuery,
       forceDiscovery: forceDiscovery,
       history: historySnapshot,
+      catalog: catalog,
       cancelToken: cancelToken,
     );
     if (rawJson == null) {
@@ -201,6 +223,22 @@ class GeminiDiscoveryService {
       );
     }
 
+    // Resolve up to 3 curated HDRezka collections selected by Gemini.
+    final matchedCollections = <HdrezkaCollection>[];
+    final seenCollectionIds = <String>{};
+    final rawCollectionIds = rawJson['collection_ids'];
+    if (rawCollectionIds is List) {
+      for (final entry in rawCollectionIds) {
+        final id = entry?.toString().trim() ?? '';
+        if (id.isEmpty || !seenCollectionIds.add(id)) continue;
+        final col = catalogById[id];
+        if (col != null) {
+          matchedCollections.add(col);
+          if (matchedCollections.length >= 3) break;
+        }
+      }
+    }
+
     final rawRecs = rawJson['recommendations'];
     final recommendations = <GeminiRecommendation>[
       if (rawRecs is List)
@@ -209,7 +247,7 @@ class GeminiDiscoveryService {
             GeminiRecommendation.fromJson(Map<String, dynamic>.from(entry)),
     ].where((r) => r.title.isNotEmpty || r.originalTitle.isNotEmpty).toList();
 
-    if (recommendations.isEmpty) {
+    if (recommendations.isEmpty && matchedCollections.isEmpty) {
       return GeminiDiscoveryResult(
         isDiscovery: true,
         isFollowUp: isFollowUp,
@@ -222,11 +260,13 @@ class GeminiDiscoveryService {
     final effectiveLang =
         language ?? (_cyrillicRegex.hasMatch(cleanQuery) ? 'ru-RU' : 'en-US');
 
-    final resolved = await Future.wait(
-      recommendations.map(
-        (rec) => _resolveRecommendation(rec, language: effectiveLang),
-      ),
-    );
+    final resolved = recommendations.isEmpty
+        ? const <MultimediaItem?>[]
+        : await Future.wait(
+            recommendations.map(
+              (rec) => _resolveRecommendation(rec, language: effectiveLang),
+            ),
+          );
 
     final seenIds = <int>{};
     final items = <MultimediaItem>[];
@@ -247,6 +287,7 @@ class GeminiDiscoveryService {
           query: cleanQuery,
           summary: summary,
           recommendations: recommendations,
+          collectionIds: matchedCollections.map((c) => c.id).toList(),
         ),
       );
       if (_history.length > maxHistoryTurns) {
@@ -260,6 +301,7 @@ class GeminiDiscoveryService {
       summary: summary,
       recommendations: recommendations,
       items: items,
+      collections: matchedCollections,
     );
   }
 
@@ -268,6 +310,7 @@ class GeminiDiscoveryService {
     required String query,
     required bool forceDiscovery,
     required List<GeminiDiscoveryTurn> history,
+    required List<HdrezkaCollection> catalog,
     CancelToken? cancelToken,
   }) async {
     final nowYear = DateTime.now().year;
@@ -298,6 +341,17 @@ class GeminiDiscoveryService {
       },
     ];
 
+    final catalogSection = catalog.isEmpty
+        ? ''
+        : '\nCurated HDRezka Collections Catalog (format "ID: Title (count)"):\n'
+            '${catalog.map((c) => c.toCatalogLine()).join('\n')}\n'
+            'Collection matching rules:\n'
+            '- When is_discovery = true and 1 to 3 collections from the catalog above genuinely match '
+            'the user topic, mood, franchise, studio, theme, or year (or when the user asks for a '
+            'collection / подборка / коллекция), include their exact IDs in collection_ids.\n'
+            '- Only use exact IDs present in the catalog above. If no collection fits well, return collection_ids = [].\n'
+            '- When is_discovery = false, always return collection_ids = [].';
+
     final payload = <String, dynamic>{
       'contents': contents,
       'systemInstruction': {
@@ -307,14 +361,14 @@ class GeminiDiscoveryService {
                 'You are a smart movie and TV show discovery assistant inside a TV streaming app. '
                 'Current year: $nowYear.\n'
                 'First, classify the latest user message:\n'
-                '- Set is_discovery = false and recommendations = [] ONLY when the user is clearly '
+                '- Set is_discovery = false, collection_ids = [], and recommendations = [] ONLY when the user is clearly '
                 'typing a specific movie, TV show, or franchise title (or person name) to look it up directly '
                 '(e.g. "Die Hard", "Breaking Bad", "Матрица", "Чародеи", "Интерстеллар") AND the message does '
                 'NOT start with [EXPLICIT AI DISCOVERY REQUEST].\n'
                 '- Set is_discovery = true when:\n'
                 '  1. The message starts with [EXPLICIT AI DISCOVERY REQUEST], OR\n'
-                '  2. The user asks for recommendations, advice, mood/genre/theme/year/rating filtering, '
-                'similar titles, or asks a natural-language question in any language, OR\n'
+                '  2. The user asks for recommendations, advice, collections/compilations (подборки/коллекции), '
+                'mood/genre/theme/year/rating filtering, similar titles, or asks a natural-language question in any language, OR\n'
                 '  3. Prior conversation turns exist and the latest message refines, narrows, rejects, or '
                 'continues them (e.g. "already seen these", "newer", "last 2 years", "more", "something lighter", '
                 '"нет, это я уже видел", "за последние пару лет", "поновее", "только сериалы", "еще").\n'
@@ -329,7 +383,8 @@ class GeminiDiscoveryService {
                 '- Always provide the exact localized title in the user language, the exact original_title '
                 '(as listed on TMDB), the exact release year, media_type ("movie" or "tv"), a concise '
                 '1-sentence reason in the user language, and a short summary in the user language describing '
-                'the selection.',
+                'the selection.'
+                '$catalogSection',
           },
         ],
       },
@@ -341,6 +396,10 @@ class GeminiDiscoveryService {
             'is_discovery': {'type': 'BOOLEAN'},
             'is_follow_up': {'type': 'BOOLEAN'},
             'summary': {'type': 'STRING'},
+            'collection_ids': {
+              'type': 'ARRAY',
+              'items': {'type': 'STRING'},
+            },
             'recommendations': {
               'type': 'ARRAY',
               'items': {
@@ -369,6 +428,7 @@ class GeminiDiscoveryService {
             'is_discovery',
             'is_follow_up',
             'summary',
+            'collection_ids',
             'recommendations',
           ],
         },

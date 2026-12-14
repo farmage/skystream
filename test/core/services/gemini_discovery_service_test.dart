@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:skystream/core/config/gemini_config.dart';
 import 'package:skystream/core/domain/entity/multimedia_item.dart';
 import 'package:skystream/core/services/gemini_discovery_service.dart';
+import 'package:skystream/core/services/hdrezka_collections_service.dart';
 import 'package:skystream/core/services/tmdb_service.dart';
 
 class _FakeTmdb implements TmdbService {
@@ -25,6 +26,17 @@ class _FakeTmdb implements TmdbService {
 
   @override
   noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _FakeCollectionsService extends HdrezkaCollectionsService {
+  _FakeCollectionsService(this._items);
+
+  final List<HdrezkaCollection> _items;
+
+  @override
+  Future<List<HdrezkaCollection>> getAllCollections({
+    CancelToken? cancelToken,
+  }) async => _items;
 }
 
 class _FakeAdapter implements HttpClientAdapter {
@@ -121,10 +133,15 @@ void main() {
 
             if (currentCall == 0) {
               // Turn 1: initial Christmas discovery query
+              final sysText =
+                  ((((data['systemInstruction'] as Map)['parts'] as List).first
+                      as Map)['text']) as String;
+              expect(sysText, contains('137: Фильмы про Новый год и Рождество (1170)'));
               return _geminiJsonResponse({
                 'is_discovery': true,
                 'is_follow_up': false,
                 'summary': 'Подборка рождественских фильмов',
+                'collection_ids': ['137', '999999'],
                 'recommendations': [
                   {
                     'title': 'Один дома',
@@ -224,7 +241,20 @@ void main() {
           ],
         });
 
-        final service = GeminiDiscoveryService(tmdb: tmdb, dio: dio);
+        final collections = _FakeCollectionsService([
+          const HdrezkaCollection(
+            id: '137',
+            title: 'Фильмы про Новый год и Рождество',
+            url: 'https://hdrzk.org/collections/137-filmy-pro-novyy-god-i-rozhdestvo/',
+            coverUrl: 'https://static.hdrezka.ac/i/137.jpg',
+            count: 1170,
+          ),
+        ]);
+        final service = GeminiDiscoveryService(
+          tmdb: tmdb,
+          collectionsService: collections,
+          dio: dio,
+        );
 
         // Turn 1
         final r1 = await service.discover(
@@ -236,6 +266,8 @@ void main() {
         expect(r1.isDiscovery, isTrue);
         expect(r1.isFollowUp, isFalse);
         expect(r1.items.single.tmdbId, 771);
+        expect(r1.collections.length, 1);
+        expect(r1.collections.single.id, '137');
         expect(service.turnCount, 1);
 
         // Turn 2 (follow-up sends user1 + model1 + user2 = 3 entries)
