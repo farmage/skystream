@@ -889,6 +889,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
               !GeminiDiscoveryService.hasExplicitPrefix(query)) ...[
             const SizedBox(height: 12),
             FilledButton.tonalIcon(
+              focusNode: _firstResultFocusNode,
               onPressed: () => _submitSearch('? $query'),
               icon: const Icon(Icons.auto_awesome_rounded, size: 18),
               label: const Text('Ask Gemini AI'),

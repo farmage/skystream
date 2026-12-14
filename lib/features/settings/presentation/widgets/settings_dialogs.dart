@@ -3080,6 +3080,17 @@ class _GeminiApiKeyDialogState extends ConsumerState<_GeminiApiKeyDialog> {
               'Enables natural-language AI movie and TV discovery in Search '
               '(e.g. "recommend christmas movies" or "? sci-fi like Interstellar").',
             ),
+            if (GeminiConfig.buildTimeApiKey.isNotEmpty &&
+                !GeminiConfig.usingUserApiKey) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Built-in Gemini API key is active. Leave blank to keep using '
+                'it, or paste your own key to override.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+              ),
+            ],
             const SizedBox(height: 12),
             CustomTextField(
               controller: _controller,
