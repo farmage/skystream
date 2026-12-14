@@ -272,6 +272,8 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
     if (hasMovieSeed) recordGenreDiagnostics('movie', movieGenreBatch);
     if (hasTvSeed) recordGenreDiagnostics('tv', tvGenreBatch);
 
+    var seedsSkippedForUnsupportedGenres = 0;
+
     for (final resolved in resolvedSeeds) {
       if (cancelToken?.isCancelled ?? false) {
         throw DioException(
@@ -291,6 +293,7 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
           (seedBatch.ids.isEmpty ||
               (plan.filters.genreMode == FilterCombination.all &&
                   seedBatch.unresolvedConcepts.isNotEmpty))) {
+        seedsSkippedForUnsupportedGenres++;
         continue;
       }
 
@@ -398,7 +401,18 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         ),
     };
 
-    if (itemsByKey.isEmpty && seedEndpointFailures == resolvedSeeds.length) {
+    if (seedsSkippedForUnsupportedGenres == resolvedSeeds.length) {
+      return DiscoveryExecutionResult.unresolved(
+        warnings: warnings,
+        metadata: metadata,
+      );
+    }
+
+    final attemptedSeeds =
+        resolvedSeeds.length - seedsSkippedForUnsupportedGenres;
+    if (itemsByKey.isEmpty &&
+        attemptedSeeds > 0 &&
+        seedEndpointFailures == attemptedSeeds) {
       return DiscoveryExecutionResult.failed(
         lastErrorCode ?? 'recommendations_failed',
         warnings: warnings,

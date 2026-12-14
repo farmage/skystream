@@ -429,19 +429,11 @@ class GeminiHttpPlanService implements GeminiPlanService {
     required SearchIntent intent,
     required MediaTarget target,
   }) {
-    final clearSet = <String>{};
-    final rawClears = decoded['clear_fields'];
-    if (rawClears is List) {
-      for (final item in rawClears) {
-        if (item is String && item.trim().isNotEmpty) {
-          clearSet.add(item.trim());
-        }
-      }
-    }
+    final clearSet = _parseStrictClearFields(decoded['clear_fields']);
 
-    final rawEntity = _asMap(decoded['entity']);
-    final rawFilters = _asMap(decoded['filters']);
-    final rawRec = _asMap(decoded['recommendation']);
+    final rawEntity = _asStrictMap(decoded['entity'], 'entity');
+    final rawFilters = _asStrictMap(decoded['filters'], 'filters');
+    final rawRec = _asStrictMap(decoded['recommendation'], 'recommendation');
 
     // For `follow_up` patches, keep the active plan's underlying execution
     // intent unless the model explicitly switched to a concrete intent.
@@ -454,6 +446,12 @@ class GeminiHttpPlanService implements GeminiPlanService {
         ? const PatchValue.absent()
         : PatchValue.value(target);
 
+    final PatchValue<PersonRole> personRolePatch = _patchPersonRole(
+      rawEntity['person_role'],
+      clearSet,
+      activePlan.entity.personRole,
+    );
+
     final entityPatch = PlanEntityPatch(
       title: _patchString(rawEntity['title'], clearSet, 'entity.title'),
       personName: _patchString(
@@ -461,13 +459,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
         clearSet,
         'entity.person_name',
       ),
-      personRole: clearSet.contains('entity.person_role')
-          ? const PatchValue.value(PersonRole.any)
-          : (rawEntity['person_role'] != null &&
-                    PersonRole.parse(rawEntity['person_role']) !=
-                        activePlan.entity.personRole
-                ? PatchValue.value(PersonRole.parse(rawEntity['person_role']))
-                : const PatchValue.absent()),
+      personRole: personRolePatch,
       franchiseName: _patchString(
         rawEntity['franchise_name'],
         clearSet,
@@ -486,9 +478,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
         clearSet,
         'filters.genre_concepts',
       ),
-      genreMode: rawFilters['genre_mode'] != null
-          ? PatchValue.value(FilterCombination.parse(rawFilters['genre_mode']))
-          : const PatchValue.absent(),
+      genreMode: _patchGenreMode(rawFilters['genre_mode'], clearSet),
       yearFrom: _patchInt(
         rawFilters['year_from'],
         clearSet,
@@ -519,8 +509,20 @@ class GeminiHttpPlanService implements GeminiPlanService {
     );
 
     final rawSeeds = rawRec['seed_entities'];
+    if (rawSeeds != null && rawSeeds is! List) {
+      throw const FormatException(
+        '"recommendation.seed_entities" must be a JSON array',
+      );
+    }
+    final isClearingSeeds = clearSet.contains('recommendation.seed_entities');
+    if (isClearingSeeds && rawSeeds is List && rawSeeds.isNotEmpty) {
+      throw const FormatException(
+        'Contradictory patch: "recommendation.seed_entities" cannot be both '
+        'set and listed in clear_fields',
+      );
+    }
     PatchValue<List<SeedEntity>> seedsPatch = const PatchValue.absent();
-    if (clearSet.contains('recommendation.seed_entities')) {
+    if (isClearingSeeds) {
       seedsPatch = const PatchValue.value(<SeedEntity>[]);
     } else if (rawSeeds is List && rawSeeds.isNotEmpty) {
       seedsPatch = PatchValue.value(
@@ -561,14 +563,101 @@ class GeminiHttpPlanService implements GeminiPlanService {
     );
   }
 
+  static final Set<String> _allowedClearPaths = Set.unmodifiable(
+    SearchPlanSchema.clearableFields,
+  );
+
+  /// Strictly validates `clear_fields` (C6.1-02): rejects non-list values,
+  /// non-string elements, empty strings, duplicates, and unknown field paths.
+  static Set<String> _parseStrictClearFields(Object? raw) {
+    if (raw == null) return const {};
+    if (raw is! List) {
+      throw const FormatException('"clear_fields" must be a JSON array');
+    }
+    final clearSet = <String>{};
+    for (final item in raw) {
+      if (item is! String) {
+        throw const FormatException('"clear_fields" entries must be strings');
+      }
+      final path = item.trim();
+      if (path.isEmpty) {
+        throw const FormatException(
+          '"clear_fields" must not contain empty paths',
+        );
+      }
+      if (!_allowedClearPaths.contains(path)) {
+        throw FormatException('Unknown clear_fields path: "$path"');
+      }
+      if (!clearSet.add(path)) {
+        throw FormatException('Duplicate clear_fields path: "$path"');
+      }
+    }
+    return clearSet;
+  }
+
+  static PatchValue<PersonRole> _patchPersonRole(
+    Object? raw,
+    Set<String> clearSet,
+    PersonRole current,
+  ) {
+    final isClearing = clearSet.contains('entity.person_role');
+    if (raw != null && raw is! String) {
+      throw const FormatException('"entity.person_role" must be a string');
+    }
+    final parsed = raw == null ? null : PersonRole.parse(raw);
+    if (isClearing && parsed != null) {
+      throw const FormatException(
+        'Contradictory patch: "entity.person_role" cannot be both set and '
+        'listed in clear_fields',
+      );
+    }
+    if (isClearing) return const PatchValue.value(PersonRole.any);
+    if (parsed == null || parsed == current) return const PatchValue.absent();
+    return PatchValue.value(parsed);
+  }
+
+  static PatchValue<FilterCombination> _patchGenreMode(
+    Object? raw,
+    Set<String> clearSet,
+  ) {
+    final isClearing = clearSet.contains('filters.genre_mode');
+    if (raw != null && raw is! String) {
+      throw const FormatException('"filters.genre_mode" must be a string');
+    }
+    final parsed = raw == null ? null : FilterCombination.parse(raw);
+    if (isClearing && parsed != null) {
+      throw const FormatException(
+        'Contradictory patch: "filters.genre_mode" cannot be both set and '
+        'listed in clear_fields',
+      );
+    }
+    if (isClearing) return const PatchValue.value(FilterCombination.all);
+    if (parsed == null) return const PatchValue.absent();
+    return PatchValue.value(parsed);
+  }
+
   static PatchValue<String> _patchString(
     Object? raw,
     Set<String> clearSet,
     String path,
   ) {
-    if (clearSet.contains(path)) return const PatchValue.value(null);
-    final str = _optionalString(raw);
-    return str == null ? const PatchValue.absent() : PatchValue.value(str);
+    final isClearing = clearSet.contains(path);
+    if (raw != null && raw is! String) {
+      throw FormatException('"$path" must be a string, got ${raw.runtimeType}');
+    }
+    final trimmed = raw is String ? raw.trim() : '';
+    if (isClearing) {
+      if (trimmed.isNotEmpty) {
+        throw FormatException(
+          'Contradictory patch: "$path" cannot be both set and listed in '
+          'clear_fields',
+        );
+      }
+      return const PatchValue.value(null);
+    }
+    return trimmed.isEmpty
+        ? const PatchValue.absent()
+        : PatchValue.value(trimmed);
   }
 
   static PatchValue<int> _patchInt(
@@ -576,10 +665,22 @@ class GeminiHttpPlanService implements GeminiPlanService {
     Set<String> clearSet,
     String path,
   ) {
-    if (clearSet.contains(path)) return const PatchValue.value(null);
-    if (raw == null) return const PatchValue.absent();
-    if (raw is int) return PatchValue.value(raw);
-    throw FormatException('"$path" must be an integer');
+    final isClearing = clearSet.contains(path);
+    if (raw != null && raw is! int) {
+      throw FormatException('"$path" must be an integer');
+    }
+    if (isClearing) {
+      if (raw != null) {
+        throw FormatException(
+          'Contradictory patch: "$path" cannot be both set and listed in '
+          'clear_fields',
+        );
+      }
+      return const PatchValue.value(null);
+    }
+    return raw == null
+        ? const PatchValue.absent()
+        : PatchValue.value(raw as int);
   }
 
   static PatchValue<double> _patchDouble(
@@ -587,10 +688,22 @@ class GeminiHttpPlanService implements GeminiPlanService {
     Set<String> clearSet,
     String path,
   ) {
-    if (clearSet.contains(path)) return const PatchValue.value(null);
-    if (raw == null) return const PatchValue.absent();
-    if (raw is num) return PatchValue.value(raw.toDouble());
-    throw FormatException('"$path" must be a number');
+    final isClearing = clearSet.contains(path);
+    if (raw != null && raw is! num) {
+      throw FormatException('"$path" must be a number');
+    }
+    if (isClearing) {
+      if (raw != null) {
+        throw FormatException(
+          'Contradictory patch: "$path" cannot be both set and listed in '
+          'clear_fields',
+        );
+      }
+      return const PatchValue.value(null);
+    }
+    return raw == null
+        ? const PatchValue.absent()
+        : PatchValue.value((raw as num).toDouble());
   }
 
   static PatchValue<List<String>> _patchStringList(
@@ -598,16 +711,28 @@ class GeminiHttpPlanService implements GeminiPlanService {
     Set<String> clearSet,
     String path,
   ) {
-    if (clearSet.contains(path)) return const PatchValue.value(<String>[]);
-    if (raw == null) return const PatchValue.absent();
-    if (raw is! List) throw FormatException('"$path" must be a JSON array');
+    final isClearing = clearSet.contains(path);
+    if (raw != null && raw is! List) {
+      throw FormatException('"$path" must be a JSON array');
+    }
     final items = <String>[];
-    for (final e in raw) {
-      if (e is! String) {
-        throw FormatException('"$path" entries must be strings');
+    if (raw is List) {
+      for (final e in raw) {
+        if (e is! String) {
+          throw FormatException('"$path" entries must be strings');
+        }
+        final trimmed = e.trim();
+        if (trimmed.isNotEmpty) items.add(trimmed);
       }
-      final trimmed = e.trim();
-      if (trimmed.isNotEmpty) items.add(trimmed);
+    }
+    if (isClearing) {
+      if (items.isNotEmpty) {
+        throw FormatException(
+          'Contradictory patch: "$path" cannot be both set and listed in '
+          'clear_fields',
+        );
+      }
+      return const PatchValue.value(<String>[]);
     }
     if (items.isEmpty) return const PatchValue.absent();
     return PatchValue.value(List.unmodifiable(items));
@@ -647,9 +772,10 @@ class GeminiHttpPlanService implements GeminiPlanService {
     return null;
   }
 
-  static Map<String, dynamic> _asMap(Object? raw) {
+  static Map<String, dynamic> _asStrictMap(Object? raw, String field) {
+    if (raw == null) return const {};
     if (raw is Map) return Map<String, dynamic>.from(raw);
-    return const {};
+    throw FormatException('"$field" must be a JSON object');
   }
 
   static String? _optionalString(Object? raw) {

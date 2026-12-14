@@ -20,6 +20,7 @@ class SearchPlanSchema {
     'entity.franchise_name',
     'entity.collection_query',
     'filters.genre_concepts',
+    'filters.genre_mode',
     'filters.year_from',
     'filters.year_to',
     'filters.minimum_rating',
@@ -191,7 +192,8 @@ class SearchPlanSchema {
         'Three-state PATCH rules (when session_operation="patch"):\n'
         '- Populate ONLY fields that are being set or replaced.\n'
         '- Leave untouched fields null (or empty arrays) AND do NOT include them in clear_fields.\n'
-        '- To explicitly remove/clear an existing filter or entity field, add its exact dot-path to clear_fields.\n'
+        '- An empty array is NOT an instruction to clear a field. Only clear_fields expresses an explicit clear operation.\n'
+        '- To explicitly remove/clear an existing filter or entity field, add its exact dot-path to clear_fields AND leave that field null/empty (never both set and clear the same field).\n'
         '- Non-empty arrays replace the previous array; never assume implicit merging.\n'
         '\n'
         'Strict constraints:\n'

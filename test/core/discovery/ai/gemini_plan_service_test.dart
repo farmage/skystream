@@ -238,6 +238,128 @@ void main() {
       expect(updated.filters.yearTo, 2024);
     });
 
+    test('enforces strict clear_fields, genre_mode reset, wrong scalar type rejection, and clear+value contradiction (C6.1.1)', () async {
+      const activePlan = MediaSearchPlan(
+        intent: SearchIntent.filterSearch,
+        target: MediaTarget.movie,
+        filters: PlanFilters(
+          genreConcepts: ['comedy', 'action'],
+          genreMode: FilterCombination.any,
+          yearFrom: 2020,
+        ),
+      );
+      final activeSession = DiscoverySessionState.empty.startNew(
+        activePlan,
+        locale: esLocale,
+      );
+
+      // 1. Clearing filters.genre_mode resets it explicitly to FilterCombination.all (C6.1-01)
+      final clearModeDio = Dio()
+        ..httpClientAdapter = _FakeGeminiAdapter(
+          (_) => _geminiJson({
+            'schema_version': 1,
+            'intent': 'follow_up',
+            'target': 'movie',
+            'session_operation': 'patch',
+            'detected_query_language': 'en',
+            'summary': 'Reset genre mode',
+            'clear_fields': ['filters.genre_mode'],
+            'entity': <String, Object?>{},
+            'filters': <String, Object?>{},
+            'recommendation': <String, Object?>{},
+            'needs_clarification': false,
+          }),
+        );
+      final modeRes =
+          await GeminiHttpPlanService(
+            dio: clearModeDio,
+            apiKeyProvider: () => 'k',
+          ).interpret(
+            query: 'require all genres',
+            session: activeSession,
+            locale: esLocale,
+          );
+      expect(modeRes.status, PlanInterpretationStatus.patch);
+      expect(
+        activeSession.applyPatch(modeRes.patch!).activePlan!.filters.genreMode,
+        FilterCombination.all,
+      );
+
+      // 2. Unknown clear_fields path -> invalid (C6.1-02)
+      final badClearDio = Dio()
+        ..httpClientAdapter = _FakeGeminiAdapter(
+          (_) => _geminiJson({
+            'schema_version': 1,
+            'intent': 'follow_up',
+            'target': 'movie',
+            'session_operation': 'patch',
+            'detected_query_language': 'en',
+            'summary': 'bad clear',
+            'clear_fields': ['filters.unknown_field'],
+            'entity': <String, Object?>{},
+            'filters': <String, Object?>{},
+            'recommendation': <String, Object?>{},
+            'needs_clarification': false,
+          }),
+        );
+      final badClearRes =
+          await GeminiHttpPlanService(
+            dio: badClearDio,
+            apiKeyProvider: () => 'k',
+          ).interpret(
+            query: 'clear unknown',
+            session: activeSession,
+            locale: esLocale,
+          );
+      expect(badClearRes.status, PlanInterpretationStatus.invalid);
+
+      // 3. Wrong scalar type (int for entity.title) -> invalid instead of silent absent (C6.1-03)
+      final wrongTypeDio = Dio()
+        ..httpClientAdapter = _FakeGeminiAdapter(
+          (_) => _geminiJson({
+            'schema_version': 1,
+            'intent': 'follow_up',
+            'target': 'movie',
+            'session_operation': 'patch',
+            'detected_query_language': 'en',
+            'summary': 'bad type',
+            'clear_fields': <String>[],
+            'entity': {'title': 12345},
+            'filters': <String, Object?>{},
+            'recommendation': <String, Object?>{},
+            'needs_clarification': false,
+          }),
+        );
+      final wrongTypeRes = await GeminiHttpPlanService(
+        dio: wrongTypeDio,
+        apiKeyProvider: () => 'k',
+      ).interpret(query: 'bad type', session: activeSession, locale: esLocale);
+      expect(wrongTypeRes.status, PlanInterpretationStatus.invalid);
+
+      // 4. Contradiction: field both set AND in clear_fields -> invalid (C6.1-04)
+      final conflictDio = Dio()
+        ..httpClientAdapter = _FakeGeminiAdapter(
+          (_) => _geminiJson({
+            'schema_version': 1,
+            'intent': 'follow_up',
+            'target': 'movie',
+            'session_operation': 'patch',
+            'detected_query_language': 'en',
+            'summary': 'conflict',
+            'clear_fields': ['filters.year_from'],
+            'entity': <String, Object?>{},
+            'filters': {'year_from': 2024},
+            'recommendation': <String, Object?>{},
+            'needs_clarification': false,
+          }),
+        );
+      final conflictRes = await GeminiHttpPlanService(
+        dio: conflictDio,
+        apiKeyProvider: () => 'k',
+      ).interpret(query: 'conflict', session: activeSession, locale: esLocale);
+      expect(conflictRes.status, PlanInterpretationStatus.invalid);
+    });
+
     test('handles reset, clarification, unknown intent rejection, and local Dart validation errors', () async {
       // 1. RESET
       final resetDio = Dio()

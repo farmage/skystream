@@ -337,6 +337,36 @@ void main() {
       // C4.2-03: Unresolved TV genre warning & degraded metadata recorded
       expect(res.warnings, contains('unresolved_genres_for_tv:horror'));
       expect(res.metadata['genre_semantics_degraded'], isTrue);
+
+      // C4.2.2: When ALL resolved seeds are skipped due to unsupported ALL genres -> unresolved (NOT empty!)
+      paths.clear();
+      final skippedRes =
+          await TmdbHttpRecommendationExecutor(
+            dio: dio,
+            apiKeyProvider: () => 'k',
+          ).execute(
+            plan: const MediaSearchPlan(
+              intent: SearchIntent.recommendation,
+              target: MediaTarget.tv,
+              filters: PlanFilters(
+                genreConcepts: ['horror', 'comedy'],
+                genreMode: FilterCombination.all,
+              ),
+              recommendation: PlanRecommendation(
+                seedEntities: [
+                  SeedEntity(
+                    title: 'Во все тяжкие',
+                    originalTitle: 'Breaking Bad',
+                    target: MediaTarget.tv,
+                  ),
+                ],
+              ),
+            ),
+            locale: locale,
+          );
+      expect(skippedRes.status, DiscoveryExecutionStatus.unresolved);
+      expect(skippedRes.warnings, contains('unsupported_genres_for_tv:horror'));
+      expect(paths.where((p) => p.contains('/recommendations')), isEmpty);
     });
 
     test('uses TV endpoints for TV seeds, delegates seedless filter plans to Discover, rejects non-recommendation intents, and handles CancelToken/HTTP 429', () async {
