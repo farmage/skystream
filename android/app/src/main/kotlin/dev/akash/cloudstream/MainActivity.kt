@@ -1,10 +1,16 @@
 package dev.akash.skystream
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Bundle
 import android.net.Uri
+import android.os.Bundle
+import android.speech.RecognizerIntent
+import android.util.Log
+import android.view.KeyEvent
 import android.widget.FrameLayout
+import androidx.activity.result.contract.ActivityResultContracts
 import io.flutter.embedding.android.FlutterEngineConfigurator
 import io.flutter.embedding.android.FlutterFragment
 import io.flutter.embedding.android.FlutterView
@@ -41,8 +47,41 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     private val MEMORY_CHANNEL = "dev.akash.skystream/device_memory"
     private val DEEP_LINK_CHANNEL = "dev.akash.skystream/deep_link"
     private val NATIVE_CONFIG_CHANNEL = "dev.akash.skystream/native_config"
+    private val VOICE_CHANNEL = "dev.akash.skystream/voice"
 
     private var pendingDeepLink: Map<String, Any>? = null
+    private var pendingVoiceQuery: String? = null
+    private var pendingVoiceLaunch = false
+    private var isVoiceSearchActive = false
+
+    private val voiceSearchLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        isVoiceSearchActive = false
+        val messenger = flutterEngine?.dartExecutor?.binaryMessenger
+        if (result.resultCode != Activity.RESULT_OK) {
+            messenger?.let {
+                MethodChannel(it, VOICE_CHANNEL).invokeMethod("onVoiceCancelled", null)
+            }
+            return@registerForActivityResult
+        }
+        val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+        val query = matches?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        if (query != null) {
+            if (messenger != null) {
+                MethodChannel(messenger, VOICE_CHANNEL).invokeMethod(
+                    "onVoiceResult",
+                    mapOf("query" to query, "source" to "remote_voice"),
+                )
+            } else {
+                pendingVoiceQuery = query
+            }
+        } else {
+            messenger?.let {
+                MethodChannel(it, VOICE_CHANNEL).invokeMethod("onVoiceCancelled", null)
+            }
+        }
+    }
 
     private var isPlaying = false
 
@@ -80,6 +119,23 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
                     val link = pendingDeepLink
                     pendingDeepLink = null
                     result.success(link)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // Native Google TV voice recognition (RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        MethodChannel(messenger, VOICE_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "isVoiceSearchAvailable" -> result.success(isVoiceSearchAvailable())
+                "startVoiceSearch" -> {
+                    val prompt = call.argument<String>("prompt")
+                    result.success(startVoiceSearch(prompt))
+                }
+                "getPendingVoiceQuery" -> {
+                    val q = pendingVoiceQuery
+                    pendingVoiceQuery = null
+                    result.success(q)
                 }
                 else -> result.notImplemented()
             }
@@ -317,7 +373,11 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         switchLaunchThemeForNormalTheme()
         super.onCreate(savedInstanceState)
-        extractDeepLink(intent)?.let { pendingDeepLink = it }
+        if (intent?.action == INTERNAL_ACTION_START_VOICE_SEARCH) {
+            pendingVoiceLaunch = true
+        } else {
+            extractDeepLink(intent)?.let { pendingDeepLink = it }
+        }
         setContentView(FrameLayout(this).apply { id = FRAGMENT_CONTAINER_ID })
         flutterFragment = supportFragmentManager.findFragmentByTag(TAG_FLUTTER_FRAGMENT) as FlutterFragment?
             ?: FlutterFragment.withNewEngine()
@@ -451,12 +511,20 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     override fun onPostResume() {
         super.onPostResume()
         flutterFragment?.onPostResume()
+        if (pendingVoiceLaunch) {
+            pendingVoiceLaunch = false
+            window?.decorView?.post { startVoiceSearch() }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         flutterFragment?.onNewIntent(intent)
+        if (intent.action == INTERNAL_ACTION_START_VOICE_SEARCH) {
+            startVoiceSearch()
+            return
+        }
         val link = extractDeepLink(intent)
         if (link != null) {
             val messenger = flutterEngine?.dartExecutor?.binaryMessenger
@@ -498,6 +566,86 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
         return null
     }
 
+    private fun createVoiceIntent(
+        prompt: String?,
+        packageName: String?,
+    ): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+        if (packageName != null) {
+            setPackage(packageName)
+        }
+        putExtra(
+            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+        )
+        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        if (!prompt.isNullOrBlank()) {
+            putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
+        }
+    }
+
+    private fun isVoiceSearchAvailable(): Boolean {
+        val katniss = createVoiceIntent(null, KATNISS_PACKAGE)
+        if (katniss.resolveActivity(packageManager) != null) return true
+        return createVoiceIntent(null, null).resolveActivity(packageManager) != null
+    }
+
+    private fun startVoiceSearch(prompt: String? = null): Boolean {
+        if (isVoiceSearchActive) {
+            return false
+        }
+        val katnissIntent = createVoiceIntent(prompt, KATNISS_PACKAGE)
+        val targetIntent = if (katnissIntent.resolveActivity(packageManager) != null) {
+            katnissIntent
+        } else {
+            createVoiceIntent(prompt, null)
+        }
+        return try {
+            isVoiceSearchActive = true
+            voiceSearchLauncher.launch(targetIntent)
+            true
+        } catch (e: ActivityNotFoundException) {
+            isVoiceSearchActive = false
+            flutterEngine?.dartExecutor?.binaryMessenger?.let {
+                MethodChannel(it, VOICE_CHANNEL).invokeMethod("onVoiceError", "unavailable")
+            }
+            false
+        } catch (e: SecurityException) {
+            isVoiceSearchActive = false
+            flutterEngine?.dartExecutor?.binaryMessenger?.let {
+                MethodChannel(it, VOICE_CHANNEL).invokeMethod("onVoiceError", "security_error")
+            }
+            false
+        }
+    }
+
+    override fun onSearchRequested(): Boolean {
+        if (isVoiceSearchAvailable()) {
+            return startVoiceSearch()
+        }
+        return super.onSearchRequested()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (BuildConfig.DEBUG && event.repeatCount == 0) {
+            Log.d(
+                REMOTE_LOG_TAG,
+                "action=${event.action} keyCode=${event.keyCode} " +
+                    "name=${KeyEvent.keyCodeToString(event.keyCode)} " +
+                    "scanCode=${event.scanCode} device=${event.deviceId}",
+            )
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_SEARCH,
+                KeyEvent.KEYCODE_INFO,
+                KeyEvent.KEYCODE_PROG_YELLOW -> {
+                    if (startVoiceSearch()) return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         flutterFragment?.onUserLeaveHint()
@@ -521,6 +669,9 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
 
     companion object {
         private const val TAG_FLUTTER_FRAGMENT = "flutter_fragment"
+        private const val REMOTE_LOG_TAG = "SkyRemote"
+        private const val KATNISS_PACKAGE = "com.google.android.katniss"
+        const val INTERNAL_ACTION_START_VOICE_SEARCH = "dev.akash.skystream.INTERNAL_START_VOICE_SEARCH"
         private val FRAGMENT_CONTAINER_ID = android.view.View.generateViewId()
 
         /**

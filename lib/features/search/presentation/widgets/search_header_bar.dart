@@ -247,6 +247,8 @@ class SearchHeaderBar extends ConsumerStatefulWidget {
   final TextEditingController textController;
   final FocusNode searchFocusNode;
   final FocusNode clearButtonFocusNode;
+  final FocusNode? voiceButtonFocusNode;
+  final VoidCallback? onVoiceSearch;
   final FocusNode moviesShowsFocusNode;
   final FocusNode liveTvFocusNode;
   final ValueChanged<String> onSubmitted;
@@ -268,6 +270,8 @@ class SearchHeaderBar extends ConsumerStatefulWidget {
     required this.textController,
     required this.searchFocusNode,
     required this.clearButtonFocusNode,
+    this.voiceButtonFocusNode,
+    this.onVoiceSearch,
     required this.moviesShowsFocusNode,
     required this.liveTvFocusNode,
     required this.onSubmitted,
@@ -569,6 +573,52 @@ class _SearchHeaderBarState extends ConsumerState<SearchHeaderBar> {
                   ),
                 ),
               ),
+
+              if (widget.onVoiceSearch != null &&
+                  widget.voiceButtonFocusNode != null) ...[
+                const SizedBox(width: 10),
+                AnimatedBuilder(
+                  animation: widget.voiceButtonFocusNode!,
+                  builder: (context, child) {
+                    final isFocused = showFocusIndicator(
+                      context,
+                      widget.voiceButtonFocusNode!.hasFocus,
+                    );
+                    return SizedBox(
+                      width: SearchHeaderBar.kFieldHeight,
+                      height: SearchHeaderBar.kFieldHeight,
+                      child: IconButton(
+                        focusNode: widget.voiceButtonFocusNode,
+                        tooltip: 'Voice Search',
+                        icon: Icon(
+                          Icons.mic_rounded,
+                          size: 22,
+                          color: isFocused
+                              ? theme.colorScheme.onPrimary
+                              : theme.colorScheme.onSurfaceVariant,
+                        ),
+                        style: IconButton.styleFrom(
+                          backgroundColor: isFocused
+                              ? theme.colorScheme.primary
+                              : (isDark
+                                    ? Colors.white.withValues(alpha: 0.08)
+                                    : Colors.black.withValues(alpha: 0.05)),
+                          shape: const CircleBorder(),
+                          side: BorderSide(
+                            color: isFocused
+                                ? theme.colorScheme.primary
+                                : theme.colorScheme.outlineVariant.withValues(
+                                    alpha: 0.35,
+                                  ),
+                            width: isFocused ? 2 : 1,
+                          ),
+                        ),
+                        onPressed: widget.onVoiceSearch,
+                      ),
+                    );
+                  },
+                ),
+              ],
 
               if (!isCompact) ...[
                 const SizedBox(width: 12),

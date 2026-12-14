@@ -8,9 +8,12 @@ import 'package:skystream/core/providers/device_info_provider.dart';
 import 'package:skystream/core/utils/layout_constants.dart';
 import 'package:skystream/core/utils/responsive_breakpoints.dart';
 import 'package:skystream/shared/widgets/custom_bottom_nav.dart';
+import 'package:skystream/core/voice/voice_search_service.dart';
+import 'package:skystream/shared/focus/app_focus.dart';
 import 'package:skystream/shared/widgets/app_sidebar.dart';
 
 import 'package:skystream/l10n/generated/app_localizations.dart';
+
 import '../../features/settings/presentation/general_settings_provider.dart';
 import 'loading_indicator.dart';
 
@@ -39,6 +42,20 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
     kSidebarDestinationCount,
     (i) => FocusNode(debugLabel: 'sidebar_$i'),
   );
+  final FocusNode _sidebarVoiceNode = FocusNode(debugLabel: 'sidebar_voice');
+  bool _voiceSearchAvailable = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(
+      VoiceSearchService.isAvailable().then((available) {
+        if (mounted && available != _voiceSearchAvailable) {
+          setState(() => _voiceSearchAvailable = available);
+        }
+      }),
+    );
+  }
 
   /// How long a pointer may sit still on a television before the cursor goes.
   ///
@@ -76,6 +93,7 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
     for (final n in _sidebarNodes) {
       n.dispose();
     }
+    _sidebarVoiceNode.dispose();
     super.dispose();
   }
 
@@ -343,12 +361,28 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
                             width: LayoutConstants.sidebarWidthCompact,
                             child: FocusTraversalGroup(
                               policy: WidgetOrderTraversalPolicy(),
-                              child: AppSidebar(
-                                currentIndex:
-                                    widget.navigationShell.currentIndex,
-                                onItemTapped: (int index) =>
-                                    _onItemTapped(index, context),
-                                focusNodes: _sidebarNodes,
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  if (_voiceSearchAvailable) ...[
+                                    _SidebarVoiceButton(
+                                      focusNode: _sidebarVoiceNode,
+                                      onMoveDown: () =>
+                                          _sidebarNodes.first.requestFocus(),
+                                      onPressed: () => unawaited(
+                                        VoiceSearchService.startVoiceSearch(),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 14),
+                                  ],
+                                  AppSidebar(
+                                    currentIndex:
+                                        widget.navigationShell.currentIndex,
+                                    onItemTapped: (int index) =>
+                                        _onItemTapped(index, context),
+                                    focusNodes: _sidebarNodes,
+                                  ),
+                                ],
                               ),
                             ),
                           ),
@@ -411,6 +445,95 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
         body: Center(
           child: Text(
             AppLocalizations.of(context)!.errorPrefix(err.toString()),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarVoiceButton extends StatefulWidget {
+  final FocusNode focusNode;
+  final VoidCallback onMoveDown;
+  final VoidCallback onPressed;
+
+  const _SidebarVoiceButton({
+    required this.focusNode,
+    required this.onMoveDown,
+    required this.onPressed,
+  });
+
+  @override
+  State<_SidebarVoiceButton> createState() => _SidebarVoiceButtonState();
+}
+
+class _SidebarVoiceButtonState extends State<_SidebarVoiceButton> {
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final showFocus = showFocusIndicator(context, _focused);
+
+    return Focus(
+      focusNode: widget.focusNode,
+      onFocusChange: (val) => setState(() => _focused = val),
+      onKeyEvent: (node, event) {
+        if (event is KeyDownEvent) {
+          if (event.logicalKey == LogicalKeyboardKey.select ||
+              event.logicalKey == LogicalKeyboardKey.enter ||
+              event.logicalKey == LogicalKeyboardKey.space) {
+            widget.onPressed();
+            return KeyEventResult.handled;
+          }
+          if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+            widget.onMoveDown();
+            return KeyEventResult.handled;
+          }
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Tooltip(
+        message: 'AI Voice Search',
+        child: GestureDetector(
+          onTap: widget.onPressed,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            width: showFocus ? 56 : 48,
+            height: showFocus ? 56 : 48,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: showFocus
+                  ? theme.colorScheme.primary
+                  : (isDark
+                        ? const Color(0xFF171717)
+                        : const Color(0xFFF9FAFB)),
+              border: Border.all(
+                color: showFocus
+                    ? theme.colorScheme.primary
+                    : (isDark
+                          ? const Color(0xFF262626)
+                          : const Color(0xFFE5E7EB)),
+                width: showFocus ? 2 : 1,
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: showFocus
+                      ? theme.colorScheme.primary.withValues(alpha: 0.45)
+                      : Colors.black.withValues(alpha: isDark ? 0.35 : 0.08),
+                  blurRadius: showFocus ? 16 : 10,
+                  offset: const Offset(0, 3),
+                ),
+              ],
+            ),
+            child: Icon(
+              Icons.mic_rounded,
+              size: showFocus ? 26 : 22,
+              color: showFocus
+                  ? theme.colorScheme.onPrimary
+                  : theme.colorScheme.primary,
+            ),
           ),
         ),
       ),

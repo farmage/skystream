@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/config/gemini_config.dart';
 import '../../../core/extensions/extension_manager.dart';
 import '../../../core/services/gemini_discovery_service.dart';
+import '../../../core/voice/voice_search_service.dart';
 import '../../../core/utils/layout_constants.dart';
 import '../../../core/utils/responsive_breakpoints.dart';
 import 'hdrezka_collection_screen.dart';
@@ -34,7 +35,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   final TextEditingController _controller = TextEditingController();
   final FocusNode _focusNode = FocusNode();
   final FocusNode _clearButtonFocusNode = FocusNode();
+  final FocusNode _voiceButtonFocusNode = FocusNode();
   final FocusNode _moviesShowsFocusNode = FocusNode();
+  bool _voiceSearchAvailable = false;
   final FocusNode _liveTvFocusNode = FocusNode();
   final FocusNode _firstSuggestionFocusNode = FocusNode();
   final FocusNode _firstResultFocusNode = FocusNode();
@@ -82,10 +85,43 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       return reopenTextFieldKeyboard(node, event);
     };
 
+    unawaited(
+      VoiceSearchService.isAvailable().then((available) {
+        if (mounted && available != _voiceSearchAvailable) {
+          setState(() => _voiceSearchAvailable = available);
+        }
+      }),
+    );
+
     _clearButtonFocusNode.onKeyEvent = (node, event) {
       if (event is KeyDownEvent) {
         if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
           _focusNode.requestFocus();
+          return KeyEventResult.handled;
+        }
+        if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+          if (_voiceSearchAvailable) {
+            _voiceButtonFocusNode.requestFocus();
+          } else {
+            _focusScopePill();
+          }
+          return KeyEventResult.handled;
+        }
+        if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+          return _focusBelowBar();
+        }
+      }
+      return KeyEventResult.ignored;
+    };
+
+    _voiceButtonFocusNode.onKeyEvent = (node, event) {
+      if (event is KeyDownEvent) {
+        if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+          if (_controller.text.isNotEmpty) {
+            _clearButtonFocusNode.requestFocus();
+          } else {
+            _focusNode.requestFocus();
+          }
           return KeyEventResult.handled;
         }
         if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
@@ -109,8 +145,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     if (_moviesShowsFocusNode.hasPrimaryFocus) {
       if (key == LogicalKeyboardKey.arrowLeft) {
         // Back into the bar, at the control the pill actually sits next
-        // to: the clear button when there is one, else the field.
-        if (_controller.text.isNotEmpty) {
+        // to: voice mic (when available), else clear button, else the field.
+        if (_voiceSearchAvailable) {
+          _voiceButtonFocusNode.requestFocus();
+        } else if (_controller.text.isNotEmpty) {
           _clearButtonFocusNode.requestFocus();
         } else {
           _focusNode.requestFocus();
@@ -258,6 +296,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     _controller.dispose();
     _focusNode.dispose();
     _clearButtonFocusNode.dispose();
+    _voiceButtonFocusNode.dispose();
     _moviesShowsFocusNode.dispose();
     _liveTvFocusNode.dispose();
     _firstSuggestionFocusNode.dispose();
@@ -339,6 +378,12 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                 textController: _controller,
                 searchFocusNode: _focusNode,
                 clearButtonFocusNode: _clearButtonFocusNode,
+                voiceButtonFocusNode: _voiceSearchAvailable
+                    ? _voiceButtonFocusNode
+                    : null,
+                onVoiceSearch: _voiceSearchAvailable
+                    ? () => unawaited(VoiceSearchService.startVoiceSearch())
+                    : null,
                 moviesShowsFocusNode: _moviesShowsFocusNode,
                 liveTvFocusNode: _liveTvFocusNode,
                 isCompact: false,
