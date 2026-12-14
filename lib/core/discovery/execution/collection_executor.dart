@@ -119,8 +119,27 @@ class CollectionCatalogRefreshService {
   final CollectionCatalogCache _cache;
   final Future<List<HdrezkaCollection>> Function({CancelToken? cancelToken})
   _fetcher;
+  Future<CollectionRefreshResult>? _inFlightRefresh;
 
-  Future<CollectionRefreshResult> refresh({CancelToken? cancelToken}) async {
+  /// Refreshes the cached catalog using single-flight coalescing (C5-03):
+  /// concurrent callers share the active refresh instead of issuing duplicate
+  /// HDRezka catalog fetches.
+  Future<CollectionRefreshResult> refresh({CancelToken? cancelToken}) {
+    final active = _inFlightRefresh;
+    if (active != null) return active;
+
+    final future = _executeRefresh(cancelToken: cancelToken);
+    _inFlightRefresh = future;
+    return future.whenComplete(() {
+      if (identical(_inFlightRefresh, future)) {
+        _inFlightRefresh = null;
+      }
+    });
+  }
+
+  Future<CollectionRefreshResult> _executeRefresh({
+    CancelToken? cancelToken,
+  }) async {
     final hadPrevious = !_cache.isCold;
     try {
       final fetched = await _fetcher(cancelToken: cancelToken);
@@ -171,16 +190,26 @@ class CacheOnlyCollectionExecutor implements CollectionExecutor {
   CacheOnlyCollectionExecutor({
     required CollectionCatalogCache cache,
     Map<String, List<String>> aliasesByCollectionId = const {},
+    this.maxAmbiguousCandidates = 10,
   }) : _cache = cache,
        _aliasesByCollectionId = {
          for (final entry in aliasesByCollectionId.entries)
            entry.key: List.unmodifiable([
              for (final alias in entry.value) _normalize(alias),
            ]),
-       };
+       } {
+    if (maxAmbiguousCandidates < 2) {
+      throw ArgumentError.value(
+        maxAmbiguousCandidates,
+        'maxAmbiguousCandidates',
+        'must be >= 2',
+      );
+    }
+  }
 
   final CollectionCatalogCache _cache;
   final Map<String, List<String>> _aliasesByCollectionId;
+  final int maxAmbiguousCandidates;
 
   static const String catalogUnavailableWarning =
       'collection_catalog_unavailable';
@@ -251,13 +280,13 @@ class CacheOnlyCollectionExecutor implements CollectionExecutor {
     final tier2 = _resolveTier(aliasMatches, warnings, metadata);
     if (tier2 != null) return tier2;
 
-    // Tier 3: Full-token match (all normalized query tokens of length >= 2
-    // present in collection title tokens or alias tokens).
+    // Tier 3 (C5-02): Full-token match requires at least 2 meaningful tokens
+    // so single generic words (e.g. "фильмы") never match the entire catalog.
     final queryTokens = normQuery
         .split(' ')
         .where((t) => t.length >= 2)
         .toSet();
-    if (queryTokens.isNotEmpty) {
+    if (queryTokens.length >= 2) {
       final tokenMatches = <HdrezkaCollection>[
         for (final col in snap.collections)
           if (_matchesAllTokens(col, queryTokens)) col,
@@ -285,8 +314,11 @@ class CacheOnlyCollectionExecutor implements CollectionExecutor {
         metadata: metadata,
       );
     }
+    final capped = matches.length > maxAmbiguousCandidates
+        ? matches.sublist(0, maxAmbiguousCandidates)
+        : matches;
     return DiscoveryExecutionResult.ambiguous(
-      [for (final col in matches) _toCandidate(col)],
+      [for (final col in capped) _toCandidate(col)],
       warnings: warnings,
       metadata: metadata,
     );

@@ -249,6 +249,94 @@ void main() {
       expect(partialRes.items.single.tmdbId, 157336);
       expect(partialRes.warnings, contains('ambiguous_seed:Dune'));
       expect(partialRes.metadata['ambiguous_seeds'], ['Dune']);
+      // C4.2-02: ambiguous candidates are preserved in partial result!
+      expect(partialRes.candidates.map((c) => c.id).toList(), [841, 438631]);
+    });
+
+    test('falls back from originalTitle to localized title (C4.2-01), aligns genre warnings/degradation (C4.2-03), and falls back to /similar on HTTP 503 but NOT 429 (C4.2-04)', () async {
+      final queries = <String>[];
+      final paths = <String>[];
+      final dio = Dio()
+        ..httpClientAdapter = _FakeRecAdapter((options) {
+          paths.add(options.path);
+          if (options.path == '/search/tv') {
+            final q = options.queryParameters['query'] as String;
+            queries.add(q);
+            // Only localized title returns a match (simulates localized TMDB miss on originalTitle)
+            if (q == 'Во все тяжкие') {
+              return _json({
+                'results': [
+                  {
+                    'id': 1396,
+                    'name': 'Во все тяжкие',
+                    'original_name': 'Breaking Bad',
+                    'first_air_date': '2008-01-20',
+                  },
+                ],
+              });
+            }
+            return _json({'results': <Object>[]});
+          }
+          if (options.path == '/tv/1396/recommendations') {
+            return _json({}, statusCode: 503);
+          }
+          if (options.path == '/tv/1396/similar') {
+            return _json({
+              'results': [
+                {
+                  'id': 60059,
+                  'name': 'Better Call Saul',
+                  'first_air_date': '2015-02-08',
+                  'genre_ids': [35, 18],
+                  'vote_average': 8.7,
+                  'popularity': 100.0,
+                },
+              ],
+            });
+          }
+          return _json({}, statusCode: 404);
+        });
+
+      final res =
+          await TmdbHttpRecommendationExecutor(
+            dio: dio,
+            apiKeyProvider: () => 'k',
+          ).execute(
+            plan: const MediaSearchPlan(
+              intent: SearchIntent.recommendation,
+              target: MediaTarget.tv,
+              filters: PlanFilters(
+                // horror unsupported on TV + comedy supported -> ANY yields partial + warning
+                genreConcepts: ['horror', 'comedy'],
+                genreMode: FilterCombination.any,
+              ),
+              recommendation: PlanRecommendation(
+                seedEntities: [
+                  SeedEntity(
+                    title: 'Во все тяжкие',
+                    originalTitle: 'Breaking Bad',
+                    target: MediaTarget.tv,
+                  ),
+                ],
+              ),
+            ),
+            locale: locale,
+          );
+
+      // C4.2-01: Tried originalTitle first, then localized title
+      expect(queries, ['Breaking Bad', 'Во все тяжкие']);
+      // C4.2-04: /recommendations 503 fell back to /similar and recovered!
+      expect(paths, [
+        '/search/tv',
+        '/search/tv',
+        '/tv/1396/recommendations',
+        '/tv/1396/similar',
+      ]);
+      expect(res.status, DiscoveryExecutionStatus.partial);
+      expect(res.items.single.tmdbId, 60059);
+      // C4.2-03: Unresolved TV genre warning & degraded metadata recorded
+      expect(res.warnings, contains('unresolved_genres_for_tv:horror'));
+      expect(res.metadata['genre_semantics_degraded'], isTrue);
     });
 
     test('uses TV endpoints for TV seeds, delegates seedless filter plans to Discover, rejects non-recommendation intents, and handles CancelToken/HTTP 429', () async {

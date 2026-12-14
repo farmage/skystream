@@ -214,6 +214,7 @@ class DiscoveryExecutionResult<T> {
 
   factory DiscoveryExecutionResult.partial(
     List<T> items, {
+    List<EntityCandidate> candidates = const [],
     List<String> warnings = const [],
     bool isInferred = false,
     Map<String, Object?> metadata = const {},
@@ -226,6 +227,7 @@ class DiscoveryExecutionResult<T> {
     return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.partial,
       items: List.unmodifiable(items),
+      candidates: List.unmodifiable(candidates),
       warnings: List.unmodifiable(warnings),
       isInferred: isInferred,
       metadata: Map.unmodifiable(metadata),

@@ -226,13 +226,51 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
     final provenanceByKey = <(MultimediaContentType, int), List<int>>{};
     var seedEndpointFailures = 0;
 
-    // Pre-resolve genre filters per catalog for post-filtering.
+    // C4.2-03: Align genre filter semantics strictly with TmdbDiscoverExecutor.
     final movieGenreBatch = plan.filters.genreConcepts.isEmpty
         ? null
         : CanonicalGenreRegistry.resolveForMovie(plan.filters.genreConcepts);
     final tvGenreBatch = plan.filters.genreConcepts.isEmpty
         ? null
         : CanonicalGenreRegistry.resolveForTv(plan.filters.genreConcepts);
+
+    final collapsedGenreGroups = <List<String>>[];
+    final unresolvedGenreConcepts = <String>{};
+    var genreDegraded = false;
+
+    void recordGenreDiagnostics(
+      String catalogName,
+      GenreBatchResolution? batch,
+    ) {
+      if (batch == null) return;
+      if (batch.collapsedConceptGroups.isNotEmpty) {
+        if (!warnings.contains(
+          TmdbHttpDiscoverExecutor.collapsedGenreWarning,
+        )) {
+          warnings.add(TmdbHttpDiscoverExecutor.collapsedGenreWarning);
+        }
+        collapsedGenreGroups.addAll(batch.collapsedConceptGroups);
+        if (plan.filters.genreMode == FilterCombination.all) {
+          genreDegraded = true;
+        }
+      }
+      if (batch.unresolvedConcepts.isNotEmpty) {
+        unresolvedGenreConcepts.addAll(batch.unresolvedConcepts);
+        final prefix =
+            (batch.ids.isEmpty ||
+                plan.filters.genreMode == FilterCombination.all)
+            ? 'unsupported_genres_for_$catalogName'
+            : 'unresolved_genres_for_$catalogName';
+        final warn = '$prefix:${batch.unresolvedConcepts.join(',')}';
+        if (!warnings.contains(warn)) warnings.add(warn);
+        genreDegraded = true;
+      }
+    }
+
+    final hasMovieSeed = resolvedSeeds.any((s) => s.mediaType == 'movie');
+    final hasTvSeed = resolvedSeeds.any((s) => s.mediaType == 'tv');
+    if (hasMovieSeed) recordGenreDiagnostics('movie', movieGenreBatch);
+    if (hasTvSeed) recordGenreDiagnostics('tv', tvGenreBatch);
 
     for (final resolved in resolvedSeeds) {
       if (cancelToken?.isCancelled ?? false) {
@@ -244,7 +282,21 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         );
       }
 
+      // Skip querying a catalog whose genre constraints cannot be satisfied
+      // (ALL with any unresolved concept, or zero resolved concepts).
+      final seedBatch = resolved.mediaType == 'movie'
+          ? movieGenreBatch
+          : tvGenreBatch;
+      if (seedBatch != null &&
+          (seedBatch.ids.isEmpty ||
+              (plan.filters.genreMode == FilterCombination.all &&
+                  seedBatch.unresolvedConcepts.isNotEmpty))) {
+        continue;
+      }
+
       var acceptedForSeed = 0;
+      var recFailed = false;
+      var hitRateLimit = false;
 
       try {
         final recResp = await _dio.get<Map<String, dynamic>>(
@@ -271,18 +323,19 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         );
       } on DioException catch (e) {
         if (CancelToken.isCancel(e)) rethrow;
-        seedEndpointFailures++;
-        lastErrorCode = _dioErrorCode(e);
+        recFailed = true;
+        final code = _dioErrorCode(e);
+        lastErrorCode = code;
+        hitRateLimit = e.response?.statusCode == 429;
         warnings.add(
-          'recommendations_failed:${resolved.mediaType}:${resolved.tmdbId}:$lastErrorCode',
+          'recommendations_failed:${resolved.mediaType}:${resolved.tmdbId}:$code',
         );
-        continue;
       }
 
-      // Bounded fallback to /similar ONLY if /recommendations yielded too few
-      // filtered candidates; empty /similar or transient /similar miss never
-      // discards valid recommendations.
-      if (acceptedForSeed < minResultsPerSeed) {
+      // C4.2-04: Allow one bounded /similar fallback when /recommendations
+      // yielded too few filtered results OR hit a transient error (never on
+      // HTTP 429 rate-limit!).
+      if (!hitRateLimit && acceptedForSeed < minResultsPerSeed) {
         try {
           final simResp = await _dio.get<Map<String, dynamic>>(
             '/${resolved.mediaType}/${resolved.tmdbId}/similar',
@@ -296,7 +349,7 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
           final simRaw = _extractList(simResp.data?['results']);
           if (simRaw.isNotEmpty) {
             sourcesUsed.add('similar');
-            _ingestCandidates(
+            final simAccepted = _ingestCandidates(
               rawList: simRaw,
               seed: resolved,
               plan: plan,
@@ -308,6 +361,9 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
               scoreByKey: scoreByKey,
               provenanceByKey: provenanceByKey,
             );
+            if (recFailed && simAccepted > 0) {
+              recFailed = false;
+            }
           }
         } on DioException catch (e) {
           if (CancelToken.isCancel(e)) rethrow;
@@ -316,6 +372,10 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
           );
         }
       }
+
+      if (recFailed) {
+        seedEndpointFailures++;
+      }
     }
 
     final metadata = <String, Object?>{
@@ -323,6 +383,13 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         for (final s in resolvedSeeds) s.tmdbId,
       ]),
       'recommendation_sources': List<String>.unmodifiable(sourcesUsed),
+      if (collapsedGenreGroups.isNotEmpty)
+        'collapsed_genre_groups': List<List<String>>.unmodifiable(
+          collapsedGenreGroups,
+        ),
+      if (unresolvedGenreConcepts.isNotEmpty)
+        'unresolved_genres': List<String>.unmodifiable(unresolvedGenreConcepts),
+      if (genreDegraded) 'genre_semantics_degraded': true,
       if (unresolvedSeedTitles.isNotEmpty)
         'unresolved_seeds': List<String>.unmodifiable(unresolvedSeedTitles),
       if (ambiguousCandidatesBySeed.isNotEmpty)
@@ -377,11 +444,13 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         unresolvedSeedTitles.isNotEmpty ||
         ambiguousCandidatesBySeed.isNotEmpty ||
         seedNetworkFailures > 0 ||
-        seedEndpointFailures > 0;
+        seedEndpointFailures > 0 ||
+        genreDegraded;
 
     if (isPartial) {
       return DiscoveryExecutionResult.partial(
         items,
+        candidates: allAmbiguousCandidates,
         warnings: warnings,
         metadata: finalMetadata,
       );
@@ -414,78 +483,95 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
     final exactCandidates = <({EntityCandidate candidate, String mediaType})>[];
     final seen = <(String, int)>{};
 
-    for (final mediaType in searchTargets) {
-      final path = mediaType == 'movie' ? '/search/movie' : '/search/tv';
-      final params = <String, dynamic>{
-        'api_key': apiKey,
-        'query': seed.originalTitle ?? seed.title,
-        'language': locale.metadataLanguage,
-        'include_adult': false,
-        'page': 1,
-      };
-      if (seed.year != null) {
-        params[mediaType == 'movie' ? 'year' : 'first_air_date_year'] =
-            seed.year;
+    // C4.2-01: Search originalTitle first; if no exact match is found and
+    // localized title differs, run one bounded fallback search by title.
+    final queryAttempts = <String>[
+      if (seed.originalTitle != null && seed.originalTitle!.trim().isNotEmpty)
+        seed.originalTitle!.trim(),
+      if (seed.title.trim().isNotEmpty &&
+          seed.title.trim().toLowerCase() !=
+              (seed.originalTitle ?? '').trim().toLowerCase())
+        seed.title.trim(),
+    ];
+
+    for (var attempt = 0; attempt < queryAttempts.length; attempt++) {
+      final searchQuery = queryAttempts[attempt];
+      for (final mediaType in searchTargets) {
+        final path = mediaType == 'movie' ? '/search/movie' : '/search/tv';
+        final params = <String, dynamic>{
+          'api_key': apiKey,
+          'query': searchQuery,
+          'language': locale.metadataLanguage,
+          'include_adult': false,
+          'page': 1,
+        };
+        if (seed.year != null) {
+          params[mediaType == 'movie' ? 'year' : 'first_air_date_year'] =
+              seed.year;
+        }
+
+        final resp = await _dio.get<Map<String, dynamic>>(
+          path,
+          queryParameters: params,
+          cancelToken: cancelToken,
+        );
+
+        for (final raw in _extractList(resp.data?['results'])) {
+          final id = raw['id'];
+          if (id is! int || id <= 0) continue;
+          if (!seen.add((mediaType, id))) continue;
+
+          final rawName =
+              ((mediaType == 'movie' ? raw['title'] : raw['name']) as String?)
+                  ?.trim() ??
+              '';
+          final rawOrig =
+              ((mediaType == 'movie'
+                          ? raw['original_title']
+                          : raw['original_name'])
+                      as String?)
+                  ?.trim() ??
+              '';
+          final rawDate =
+              ((mediaType == 'movie'
+                          ? raw['release_date']
+                          : raw['first_air_date'])
+                      as String?)
+                  ?.trim() ??
+              '';
+          final year = rawDate.isEmpty
+              ? null
+              : DateTime.tryParse(rawDate)?.year;
+
+          final normName = _normalize(rawName);
+          final normCandOrig = _normalize(rawOrig);
+          final titleMatches =
+              normName == normTitle ||
+              normCandOrig == normTitle ||
+              (normOrig != null &&
+                  (normName == normOrig || normCandOrig == normOrig));
+          if (!titleMatches) continue;
+
+          if (seed.year != null && year != seed.year) continue;
+
+          final popularity = (raw['popularity'] as num?)?.toDouble();
+          exactCandidates.add((
+            mediaType: mediaType,
+            candidate: EntityCandidate(
+              id: id,
+              entityType: mediaType,
+              name: rawName.isNotEmpty ? rawName : rawOrig,
+              originalName: rawOrig.isNotEmpty ? rawOrig : null,
+              year: year,
+              imageUrl: _posterUrl(raw['poster_path'] as String?),
+              rankScore: popularity != null && popularity.isFinite
+                  ? popularity
+                  : null,
+            ),
+          ));
+        }
       }
-
-      final resp = await _dio.get<Map<String, dynamic>>(
-        path,
-        queryParameters: params,
-        cancelToken: cancelToken,
-      );
-
-      for (final raw in _extractList(resp.data?['results'])) {
-        final id = raw['id'];
-        if (id is! int || id <= 0) continue;
-        if (!seen.add((mediaType, id))) continue;
-
-        final rawName =
-            ((mediaType == 'movie' ? raw['title'] : raw['name']) as String?)
-                ?.trim() ??
-            '';
-        final rawOrig =
-            ((mediaType == 'movie'
-                        ? raw['original_title']
-                        : raw['original_name'])
-                    as String?)
-                ?.trim() ??
-            '';
-        final rawDate =
-            ((mediaType == 'movie'
-                        ? raw['release_date']
-                        : raw['first_air_date'])
-                    as String?)
-                ?.trim() ??
-            '';
-        final year = rawDate.isEmpty ? null : DateTime.tryParse(rawDate)?.year;
-
-        final normName = _normalize(rawName);
-        final normCandOrig = _normalize(rawOrig);
-        final titleMatches =
-            normName == normTitle ||
-            normCandOrig == normTitle ||
-            (normOrig != null &&
-                (normName == normOrig || normCandOrig == normOrig));
-        if (!titleMatches) continue;
-
-        if (seed.year != null && year != seed.year) continue;
-
-        final popularity = (raw['popularity'] as num?)?.toDouble();
-        exactCandidates.add((
-          mediaType: mediaType,
-          candidate: EntityCandidate(
-            id: id,
-            entityType: mediaType,
-            name: rawName.isNotEmpty ? rawName : rawOrig,
-            originalName: rawOrig.isNotEmpty ? rawOrig : null,
-            year: year,
-            imageUrl: _posterUrl(raw['poster_path'] as String?),
-            rankScore: popularity != null && popularity.isFinite
-                ? popularity
-                : null,
-          ),
-        ));
-      }
+      if (exactCandidates.isNotEmpty) break;
     }
 
     if (exactCandidates.isEmpty) {

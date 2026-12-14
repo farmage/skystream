@@ -84,7 +84,11 @@ void main() {
       expect(alias.status, DiscoveryExecutionStatus.success);
       expect(alias.items.single.id, '137');
 
-      // Tier 3: token match hitting 2 collections -> ambiguous (never picks first!)
+      // Tier 3 (C5-02): single generic token ("Фильмы") must NOT match the catalog
+      final tooBroad = await executor.execute(query: 'Фильмы', locale: locale);
+      expect(tooBroad.status, DiscoveryExecutionStatus.unresolved);
+
+      // Tier 3: >=2 meaningful tokens hitting 2 collections -> ambiguous (never picks first!)
       final ambiguous = await executor.execute(
         query: 'Фильмы про',
         locale: locale,
@@ -180,5 +184,33 @@ void main() {
       expect(match.items.single.id, '138');
       expect(fetchCalls, 2);
     });
+
+    test(
+      'coalesces concurrent refresh calls via single-flight guard (C5-03)',
+      () async {
+        var fetchCalls = 0;
+        final cache = CollectionCatalogCache();
+        final refresher = CollectionCatalogRefreshService(
+          cache: cache,
+          fetcher: ({CancelToken? cancelToken}) async {
+            fetchCalls++;
+            await Future<void>.delayed(const Duration(milliseconds: 25));
+            return sampleCollections;
+          },
+        );
+
+        final results = await Future.wait([
+          refresher.refresh(),
+          refresher.refresh(),
+          refresher.refresh(),
+        ]);
+
+        expect(fetchCalls, 1);
+        expect(
+          results.every((r) => r.succeeded && r.collectionCount == 3),
+          isTrue,
+        );
+      },
+    );
   });
 }
