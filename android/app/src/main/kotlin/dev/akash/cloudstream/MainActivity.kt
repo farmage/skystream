@@ -1,16 +1,16 @@
 package dev.akash.skystream
 
-import android.app.Activity
-import android.content.ActivityNotFoundException
+import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
-import android.speech.RecognizerIntent
 import android.util.Log
 import android.view.KeyEvent
 import android.widget.FrameLayout
 import androidx.activity.result.contract.ActivityResultContracts
+import dev.akash.skystream.voice.SpeechRecognitionConfig
+import dev.akash.skystream.voice.SpeechRecognitionCoordinator
 import io.flutter.embedding.android.FlutterEngineConfigurator
 import io.flutter.embedding.android.FlutterFragment
 import io.flutter.embedding.android.FlutterView
@@ -47,56 +47,24 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     private val MEMORY_CHANNEL = "dev.akash.skystream/device_memory"
     private val DEEP_LINK_CHANNEL = "dev.akash.skystream/deep_link"
     private val NATIVE_CONFIG_CHANNEL = "dev.akash.skystream/native_config"
-    private val VOICE_CHANNEL = "dev.akash.skystream/voice"
-
-    private data class PendingVoiceResult(
-        val requestId: String,
-        val query: String,
-    )
+    private val VOICE_CHANNEL = SpeechRecognitionCoordinator.VOICE_CHANNEL
 
     private var pendingDeepLink: Map<String, Any>? = null
-    private var pendingVoiceResult: PendingVoiceResult? = null
-    private var voiceChannelReady = false
     private var pendingVoiceLaunch = false
-    private var isVoiceSearchActive = false
 
-    private val voiceSearchLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        isVoiceSearchActive = false
-        val messenger = flutterEngine?.dartExecutor?.binaryMessenger
-        if (result.resultCode != Activity.RESULT_OK) {
-            if (voiceChannelReady && messenger != null) {
-                MethodChannel(messenger, VOICE_CHANNEL).invokeMethod("onVoiceCancelled", null)
-            }
-            return@registerForActivityResult
-        }
-        val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-        val query = matches?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-        if (query != null) {
-            pendingVoiceResult = PendingVoiceResult(
-                requestId = java.util.UUID.randomUUID().toString(),
-                query = query,
-            )
-            if (voiceChannelReady) {
-                deliverPendingVoiceResult()
-            }
-        } else if (voiceChannelReady && messenger != null) {
-            MethodChannel(messenger, VOICE_CHANNEL).invokeMethod("onVoiceCancelled", null)
-        }
+    private val recordAudioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        voiceCoordinator.onPermissionResult(granted)
     }
 
-    private fun deliverPendingVoiceResult() {
-        val pending = pendingVoiceResult ?: return
-        val messenger = flutterEngine?.dartExecutor?.binaryMessenger ?: return
-        if (!voiceChannelReady) return
-        MethodChannel(messenger, VOICE_CHANNEL).invokeMethod(
-            "onVoiceResult",
-            mapOf(
-                "requestId" to pending.requestId,
-                "query" to pending.query,
-                "source" to "remote_voice",
-            ),
+    private val voiceCoordinator: SpeechRecognitionCoordinator by lazy {
+        SpeechRecognitionCoordinator(
+            activity = this,
+            messengerProvider = { flutterEngine?.dartExecutor?.binaryMessenger },
+            requestAudioPermission = {
+                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            },
         )
     }
 
@@ -141,24 +109,32 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
             }
         }
 
-        // Native Google TV voice recognition (RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+        // Direct Android TV SpeechRecognizer coordinator (V1.3)
         MethodChannel(messenger, VOICE_CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
-                "isVoiceSearchAvailable" -> result.success(isVoiceSearchAvailable())
+                "isVoiceSearchAvailable" -> result.success(voiceCoordinator.isAvailable())
                 "startVoiceSearch" -> {
-                    val prompt = call.argument<String>("prompt")
-                    result.success(startVoiceSearch(prompt))
+                    val languageTag = call.argument<String>("languageTag")
+                    result.success(
+                        voiceCoordinator.start(
+                            SpeechRecognitionConfig(languageTag = languageTag),
+                        ),
+                    )
+                }
+                "cancelVoiceSearch" -> {
+                    voiceCoordinator.cancel()
+                    result.success(null)
+                }
+                "setPreferredLanguage" -> {
+                    voiceCoordinator.setPreferredLanguageTag(call.argument<String>("languageTag"))
+                    result.success(null)
                 }
                 "voiceChannelReady" -> {
-                    voiceChannelReady = true
+                    voiceCoordinator.onChannelReady()
                     result.success(null)
-                    deliverPendingVoiceResult()
                 }
                 "acknowledgeVoiceResult" -> {
-                    val requestId = call.argument<String>("requestId")
-                    if (requestId != null && pendingVoiceResult?.requestId == requestId) {
-                        pendingVoiceResult = null
-                    }
+                    voiceCoordinator.acknowledgeResult(call.argument<String>("requestId"))
                     result.success(null)
                 }
                 else -> result.notImplemented()
@@ -386,7 +362,7 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        voiceChannelReady = false
+        voiceCoordinator.onEngineDetached()
     }
 
     private fun flutterViewIn(view: android.view.View?): FlutterView? = when (view) {
@@ -442,7 +418,13 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        voiceCoordinator.onActivityStop()
+    }
+
     override fun onDestroy() {
+        voiceCoordinator.dispose()
         super.onDestroy()
         try {
             unregisterReceiver(receiver)
@@ -592,60 +574,10 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
         return null
     }
 
-    private fun createVoiceIntent(
-        prompt: String?,
-        packageName: String?,
-    ): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-        if (packageName != null) {
-            setPackage(packageName)
-        }
-        putExtra(
-            RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-            RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
-        )
-        putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-        if (!prompt.isNullOrBlank()) {
-            putExtra(RecognizerIntent.EXTRA_PROMPT, prompt)
-        }
-    }
-
-    private fun isVoiceSearchAvailable(): Boolean {
-        val katniss = createVoiceIntent(null, KATNISS_PACKAGE)
-        if (katniss.resolveActivity(packageManager) != null) return true
-        return createVoiceIntent(null, null).resolveActivity(packageManager) != null
-    }
-
-    private fun startVoiceSearch(prompt: String? = null): Boolean {
-        if (isVoiceSearchActive) {
-            return false
-        }
-        val katnissIntent = createVoiceIntent(prompt, KATNISS_PACKAGE)
-        val targetIntent = if (katnissIntent.resolveActivity(packageManager) != null) {
-            katnissIntent
-        } else {
-            createVoiceIntent(prompt, null)
-        }
-        return try {
-            isVoiceSearchActive = true
-            voiceSearchLauncher.launch(targetIntent)
-            true
-        } catch (e: ActivityNotFoundException) {
-            isVoiceSearchActive = false
-            flutterEngine?.dartExecutor?.binaryMessenger?.let {
-                MethodChannel(it, VOICE_CHANNEL).invokeMethod("onVoiceError", "unavailable")
-            }
-            false
-        } catch (e: SecurityException) {
-            isVoiceSearchActive = false
-            flutterEngine?.dartExecutor?.binaryMessenger?.let {
-                MethodChannel(it, VOICE_CHANNEL).invokeMethod("onVoiceError", "security_error")
-            }
-            false
-        }
-    }
+    private fun startVoiceSearch(): Boolean = voiceCoordinator.start()
 
     override fun onSearchRequested(): Boolean {
-        if (isVoiceSearchAvailable()) {
+        if (voiceCoordinator.isAvailable()) {
             return startVoiceSearch()
         }
         return super.onSearchRequested()
@@ -696,7 +628,6 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity(), FlutterEngineCon
     companion object {
         private const val TAG_FLUTTER_FRAGMENT = "flutter_fragment"
         private const val REMOTE_LOG_TAG = "SkyRemote"
-        private const val KATNISS_PACKAGE = "com.google.android.katniss"
         const val INTERNAL_ACTION_START_VOICE_SEARCH = "dev.akash.skystream.INTERNAL_START_VOICE_SEARCH"
         private val FRAGMENT_CONTAINER_ID = android.view.View.generateViewId()
 

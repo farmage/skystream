@@ -15,6 +15,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:challenge_browser/challenge_browser.dart' show PageDialog;
 
 import 'core/theme/theme_provider.dart';
+import 'core/voice/voice_listening_overlay.dart';
 import 'core/voice/voice_search_service.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
@@ -674,7 +675,7 @@ class _MyAppState extends ConsumerState<MyApp> {
             result = TvLogicalScale(
               enabled: profile?.isTv == true,
               router: appRouter,
-              child: result,
+              child: VoiceListeningHost(child: result),
             );
 
             if (!kIsWeb &&
