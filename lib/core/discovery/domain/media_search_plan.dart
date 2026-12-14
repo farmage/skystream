@@ -696,7 +696,7 @@ class MediaSearchPlan {
         ? (patch.needsClarification.value ?? false)
         : needsClarification;
 
-    return MediaSearchPlan(
+    final patchedPlan = MediaSearchPlan(
       schemaVersion: patch.schemaVersion ?? schemaVersion,
       intent: nextIntent,
       target: nextTarget,
@@ -714,6 +714,13 @@ class MediaSearchPlan {
         clarificationReason,
       ),
     );
+    final result = patchedPlan.validate();
+    if (!result.isValid) {
+      throw ArgumentError(
+        'Patched MediaSearchPlan is invalid: ${result.errors.join('; ')}',
+      );
+    }
+    return patchedPlan;
   }
 
   /// Validates business invariants locally in Dart (never trusting external
@@ -931,9 +938,7 @@ class MediaSearchPlanPatch {
       target: json.containsKey('target') && json['target'] != null
           ? PatchValue.value(MediaTarget.parse(json['target']))
           : const PatchValue.absent(),
-      sessionOperation:
-          json.containsKey('session_operation') &&
-              json['session_operation'] != null
+      sessionOperation: json.containsKey('session_operation')
           ? _parsePatchSessionOperation(json['session_operation'])
           : const PatchValue.absent(),
       entity: json['entity'] == null
@@ -976,11 +981,10 @@ class MediaSearchPlanPatch {
       );
     }
     if (sessionOperation.isPresent &&
-        sessionOperation.value != null &&
         sessionOperation.value != SessionOperation.patch) {
       errors.add(
         'MediaSearchPlanPatch only permits session_operation "patch", '
-        'got "${sessionOperation.value!.wireValue}"',
+        'got "${sessionOperation.value?.wireValue}"',
       );
     }
     return SearchPlanValidationResult(List.unmodifiable(errors));

@@ -93,6 +93,9 @@ class DiscoverySessionState {
     if (activePlan != null && turnCount < 1) {
       errors.add('turn_count must be >= 1 when active_plan is present');
     }
+    if (activePlan != null && locale == null) {
+      errors.add('locale is required when active_plan is present');
+    }
 
     _validateIdList(previousResultIds, 'previous_result_ids', errors);
     _validateIdList(selectedResultIds, 'selected_result_ids', errors);
@@ -117,6 +120,13 @@ class DiscoverySessionState {
     MediaSearchPlan plan, {
     required DiscoveryLocale locale,
   }) {
+    final validation = plan.validateAgainstSession(hasActiveSession: false);
+    if (!validation.isValid) {
+      throw ArgumentError(
+        'Cannot start new session with invalid plan: '
+        '${validation.errors.join('; ')}',
+      );
+    }
     return DiscoverySessionState(
       activePlan: plan,
       locale: locale,
@@ -130,13 +140,34 @@ class DiscoverySessionState {
   /// Replaces the active search task within the same conversational session
   /// (`REPLACE`), preserving session continuity (`turnCount`, `locale`, and
   /// accumulated user exclusions/selections).
+  ///
+  /// Requires an active session and an available locale (C1-08), and validates
+  /// [plan] atomically before returning the new state (C1-07).
   DiscoverySessionState replacePlan(
     MediaSearchPlan plan, {
     DiscoveryLocale? locale,
   }) {
+    if (activePlan == null) {
+      throw StateError(
+        'Cannot apply SessionOperation.replace without an active session',
+      );
+    }
+    final effectiveLocale = locale ?? this.locale;
+    if (effectiveLocale == null) {
+      throw StateError(
+        'Cannot apply SessionOperation.replace without a session locale',
+      );
+    }
+    final validation = plan.validateAgainstSession(hasActiveSession: true);
+    if (!validation.isValid) {
+      throw ArgumentError(
+        'Cannot replace session with invalid plan: '
+        '${validation.errors.join('; ')}',
+      );
+    }
     return DiscoverySessionState(
       activePlan: plan,
-      locale: locale ?? this.locale,
+      locale: effectiveLocale,
       previousResultIds: previousResultIds,
       selectedResultIds: selectedResultIds,
       excludedResultIds: excludedResultIds,

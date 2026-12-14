@@ -342,8 +342,8 @@ void main() {
       expect(updated.recommendation.seedEntities.length, 1);
     });
 
-    test('rejects contradictory lifecycle operations (new/replace/reset) in PATCH (C1-02)', () {
-      for (final forbidden in const ['new', 'replace', 'reset']) {
+    test('rejects contradictory lifecycle operations and explicit null in PATCH (C1-02, C1-09)', () {
+      for (final forbidden in const ['new', 'replace', 'reset', null]) {
         expect(
           () => MediaSearchPlanPatch.fromJson({
             'session_operation': forbidden,
@@ -353,10 +353,11 @@ void main() {
         );
       }
 
-      for (final forbiddenOp in const [
+      for (final forbiddenOp in const <SessionOperation?>[
         SessionOperation.newSession,
         SessionOperation.replace,
         SessionOperation.reset,
+        null,
       ]) {
         final badPatch = MediaSearchPlanPatch(
           sessionOperation: PatchValue.value(forbiddenOp),
@@ -364,6 +365,23 @@ void main() {
         expect(badPatch.validate().isValid, isFalse);
         expect(() => basePlan.applyPatch(badPatch), throwsArgumentError);
       }
+    });
+
+    test('validates resulting plan atomically after PATCH (C1-07)', () {
+      const recPlan = MediaSearchPlan(
+        intent: SearchIntent.recommendation,
+        target: MediaTarget.movie,
+        recommendation: PlanRecommendation(moodConcepts: ['adventurous']),
+      );
+      final invalidTransitionPatch = MediaSearchPlanPatch.fromJson(const {
+        'session_operation': 'patch',
+        'intent': 'person_search',
+        'recommendation': {'mood_concepts': <String>[]},
+      });
+      expect(
+        () => recPlan.applyPatch(invalidTransitionPatch),
+        throwsArgumentError,
+      );
     });
   });
 
@@ -506,6 +524,63 @@ void main() {
       final validation = badIds.validate();
       expect(validation.isValid, isFalse);
       expect(validation.errors.length, 5);
+
+      const activeWithoutLocale = DiscoverySessionState(
+        activePlan: initialPlan,
+        turnCount: 1,
+      );
+      expect(activeWithoutLocale.validate().isValid, isFalse);
+    });
+
+    test('enforces atomic validation on startNew/replacePlan (C1-07) and rejects REPLACE without active session (C1-08)', () {
+      const invalidPlan = MediaSearchPlan(
+        intent: SearchIntent.personSearch,
+        target: MediaTarget.movie,
+      );
+      expect(
+        () =>
+            DiscoverySessionState.empty.startNew(invalidPlan, locale: ruLocale),
+        throwsArgumentError,
+      );
+
+      const standaloneFollowUp = MediaSearchPlan(
+        intent: SearchIntent.followUp,
+        target: MediaTarget.movie,
+      );
+      expect(
+        () => DiscoverySessionState.empty.startNew(
+          standaloneFollowUp,
+          locale: ruLocale,
+        ),
+        throwsArgumentError,
+      );
+
+      const replacePlan = MediaSearchPlan(
+        intent: SearchIntent.franchiseSearch,
+        target: MediaTarget.movie,
+        sessionOperation: SessionOperation.replace,
+        entity: PlanEntity(franchiseName: 'Die Hard'),
+      );
+      expect(
+        () => DiscoverySessionState.empty.replacePlan(
+          replacePlan,
+          locale: ruLocale,
+        ),
+        throwsStateError,
+      );
+      expect(
+        () => DiscoverySessionState.empty.applyPlan(
+          replacePlan,
+          locale: ruLocale,
+        ),
+        throwsStateError,
+      );
+
+      final active = DiscoverySessionState.empty.startNew(
+        initialPlan,
+        locale: ruLocale,
+      );
+      expect(() => active.replacePlan(invalidPlan), throwsArgumentError);
     });
   });
 }
