@@ -171,6 +171,7 @@ void main() {
         schemaVersion: 2,
         intent: SearchIntent.titleSearch,
         target: MediaTarget.movie,
+        entity: PlanEntity(title: 'Dune'),
       );
       final validation = futureVersion.validate();
       expect(validation.isValid, isFalse);
@@ -205,6 +206,68 @@ void main() {
       expect(result.isValid, isFalse);
       expect(result.errors.length, 8);
       expect(invalid.blocksExecution, isTrue);
+    });
+
+    test('enforces semantic intent invariants (C1-06) and session-level follow_up check', () {
+      const missingTitle = MediaSearchPlan(
+        intent: SearchIntent.titleSearch,
+        target: MediaTarget.movie,
+      );
+      expect(missingTitle.validate().isValid, isFalse);
+
+      const missingPerson = MediaSearchPlan(
+        intent: SearchIntent.personSearch,
+        target: MediaTarget.movie,
+      );
+      expect(missingPerson.validate().isValid, isFalse);
+
+      const missingFranchise = MediaSearchPlan(
+        intent: SearchIntent.franchiseSearch,
+        target: MediaTarget.movie,
+      );
+      expect(missingFranchise.validate().isValid, isFalse);
+
+      const missingCollection = MediaSearchPlan(
+        intent: SearchIntent.collectionSearch,
+        target: MediaTarget.both,
+      );
+      expect(missingCollection.validate().isValid, isFalse);
+
+      const emptyFilter = MediaSearchPlan(
+        intent: SearchIntent.filterSearch,
+        target: MediaTarget.movie,
+      );
+      expect(emptyFilter.validate().isValid, isFalse);
+
+      const yearOnlyFilter = MediaSearchPlan(
+        intent: SearchIntent.filterSearch,
+        target: MediaTarget.movie,
+        filters: PlanFilters(yearFrom: 2024),
+      );
+      expect(yearOnlyFilter.validate().isValid, isTrue);
+
+      const emptyRec = MediaSearchPlan(
+        intent: SearchIntent.recommendation,
+        target: MediaTarget.movie,
+      );
+      expect(emptyRec.validate().isValid, isFalse);
+
+      const standaloneFollowUp = MediaSearchPlan(
+        intent: SearchIntent.followUp,
+        target: MediaTarget.movie,
+      );
+      expect(
+        standaloneFollowUp
+            .validateAgainstSession(hasActiveSession: false)
+            .isValid,
+        isFalse,
+      );
+      expect(
+        standaloneFollowUp
+            .validateAgainstSession(hasActiveSession: true)
+            .isValid,
+        isTrue,
+      );
     });
   });
 
@@ -245,7 +308,6 @@ void main() {
       });
 
       final updated = basePlan.applyPatch(patch);
-      // Changed fields
       expect(updated.target, MediaTarget.tv);
       expect(updated.entity.personName, isNull);
       expect(updated.filters.yearFrom, isNull);
@@ -269,45 +331,69 @@ void main() {
           'genre_concepts': ['comedy'],
           'genre_mode': 'any',
         },
-        'recommendation': {
-          'mood_concepts': <String>[],
-          // keyword_concepts omitted -> preserved
-          // seed_entities omitted -> preserved
-        },
+        'recommendation': {'mood_concepts': <String>[]},
       });
 
       final updated = basePlan.applyPatch(replaceAndClearPatch);
-      // Non-empty replaces (not merged with science_fiction/action)
       expect(updated.filters.genreConcepts, ['comedy']);
       expect(updated.filters.genreMode, FilterCombination.any);
-      // Explicit empty array clears
       expect(updated.recommendation.moodConcepts, isEmpty);
-      // Omitted arrays preserved
       expect(updated.recommendation.keywordConcepts, ['dystopia']);
       expect(updated.recommendation.seedEntities.length, 1);
+    });
+
+    test('rejects contradictory lifecycle operations (new/replace/reset) in PATCH (C1-02)', () {
+      for (final forbidden in const ['new', 'replace', 'reset']) {
+        expect(
+          () => MediaSearchPlanPatch.fromJson({
+            'session_operation': forbidden,
+            'filters': const {'minimum_rating': 8.0},
+          }),
+          throwsFormatException,
+        );
+      }
+
+      for (final forbiddenOp in const [
+        SessionOperation.newSession,
+        SessionOperation.replace,
+        SessionOperation.reset,
+      ]) {
+        final badPatch = MediaSearchPlanPatch(
+          sessionOperation: PatchValue.value(forbiddenOp),
+        );
+        expect(badPatch.validate().isValid, isFalse);
+        expect(() => basePlan.applyPatch(badPatch), throwsArgumentError);
+      }
     });
   });
 
   group('DiscoverySessionState lifecycle', () {
-    const locale = DiscoveryLocale(
+    const ruLocale = DiscoveryLocale(
       uiLocale: 'en-US',
       queryLanguage: 'ru',
       metadataLanguage: 'ru-RU',
+    );
+    const esLocale = DiscoveryLocale(
+      uiLocale: 'en-US',
+      queryLanguage: 'es',
+      metadataLanguage: 'es-ES',
     );
     const initialPlan = MediaSearchPlan(
       intent: SearchIntent.recommendation,
       target: MediaTarget.movie,
       filters: PlanFilters(genreConcepts: ['science_fiction'], yearFrom: 2020),
+      excludedIds: [501],
     );
 
-    test('handles NEW, PATCH, REPLACE, RESET and tracks shown/selected/excluded IDs', () {
+    test('handles NEW, PATCH, REPLACE, RESET, plan-vs-session exclusions (C1-03), and locale isolation (C1-04)', () {
       var session = DiscoverySessionState.empty.startNew(
         initialPlan,
-        locale: locale,
+        locale: ruLocale,
       );
       expect(session.hasActiveSession, isTrue);
       expect(session.turnCount, 1);
-      expect(session.locale, locale);
+      expect(session.locale, ruLocale);
+      expect(session.validate().isValid, isTrue);
 
       session = session
           .recordShownResults([101, 102, 101])
@@ -316,23 +402,26 @@ void main() {
       expect(session.previousResultIds, [101, 102]);
       expect(session.selectedResultIds, [102]);
       expect(session.excludedResultIds, [101]);
+      expect(session.effectiveExcludedIds, [101, 501]);
 
-      // PATCH updates active plan and preserves session history & exclusions
-      final patch = MediaSearchPlanPatch.fromJson(const {
+      // PATCH updates plan-scoped excluded_ids: [] clears plan exclusions
+      // without erasing accumulated user history in excludedResultIds (C1-03).
+      final clearPlanExclusionsPatch = MediaSearchPlanPatch.fromJson(const {
         'session_operation': 'patch',
         'target': 'tv',
         'filters': {'minimum_rating': 7.5},
-        'excluded_ids': [103],
+        'excluded_ids': <int>[],
       });
-      session = session.applyPatch(patch);
+      session = session.applyPatch(clearPlanExclusionsPatch);
       expect(session.turnCount, 2);
       expect(session.activePlan!.target, MediaTarget.tv);
       expect(session.activePlan!.filters.genreConcepts, ['science_fiction']);
       expect(session.activePlan!.filters.minimumRating, 7.5);
-      expect(session.previousResultIds, [101, 102]);
-      expect(session.excludedResultIds, [101, 103]);
+      expect(session.activePlan!.excludedIds, isEmpty);
+      expect(session.excludedResultIds, [101]);
+      expect(session.effectiveExcludedIds, [101]);
 
-      // REPLACE swaps task within same session (keeps turnCount incrementing & exclusions)
+      // REPLACE swaps task within same session (keeps turnCount & user exclusions)
       const replacementPlan = MediaSearchPlan(
         intent: SearchIntent.franchiseSearch,
         target: MediaTarget.movie,
@@ -343,14 +432,18 @@ void main() {
       expect(session.turnCount, 3);
       expect(session.activePlan!.intent, SearchIntent.franchiseSearch);
       expect(session.activePlan!.filters.genreConcepts, isEmpty);
-      expect(session.excludedResultIds, [101, 103]);
+      expect(session.excludedResultIds, [101]);
+      expect(session.locale, ruLocale);
 
       // JSON round-trip of full session state
       expect(DiscoverySessionState.fromJson(session.toJson()), session);
+      expect(session.validate().isValid, isTrue);
 
-      // NEW starts independent session and discards prior IDs
-      session = session.startNew(initialPlan);
+      // NEW requires explicit locale and never inherits previous session locale (C1-04)
+      expect(() => session.applyPlan(initialPlan), throwsArgumentError);
+      session = session.startNew(initialPlan, locale: esLocale);
       expect(session.turnCount, 1);
+      expect(session.locale, esLocale);
       expect(session.previousResultIds, isEmpty);
       expect(session.selectedResultIds, isEmpty);
       expect(session.excludedResultIds, isEmpty);
@@ -359,15 +452,60 @@ void main() {
       session = session.reset();
       expect(session, DiscoverySessionState.empty);
       expect(session.hasActiveSession, isFalse);
+      expect(session.validate().isValid, isTrue);
     });
 
-    test('applyPatch throws StateError when no active session exists', () {
+    test('applyPlan rejects SessionOperation.patch (C1-01) and applyPatch rejects empty session', () {
+      const patchPlan = MediaSearchPlan(
+        intent: SearchIntent.filterSearch,
+        target: MediaTarget.movie,
+        sessionOperation: SessionOperation.patch,
+        filters: PlanFilters(minimumRating: 8.0),
+      );
+
+      final active = DiscoverySessionState.empty.startNew(
+        initialPlan,
+        locale: ruLocale,
+      );
+
+      expect(() => active.applyPlan(patchPlan), throwsStateError);
+      expect(
+        () => DiscoverySessionState.empty.applyPlan(patchPlan),
+        throwsStateError,
+      );
       expect(
         () => DiscoverySessionState.empty.applyPatch(
           const MediaSearchPlanPatch(),
         ),
         throwsStateError,
       );
+    });
+
+    test('DiscoverySessionState.validate catches negative turnCount, invalid/duplicate IDs, and plan mismatches (C1-05)', () {
+      const badTurn = DiscoverySessionState(turnCount: -1);
+      expect(badTurn.validate().isValid, isFalse);
+
+      const nonZeroWithoutPlan = DiscoverySessionState(turnCount: 2);
+      expect(nonZeroWithoutPlan.validate().isValid, isFalse);
+
+      const zeroWithPlan = DiscoverySessionState(
+        activePlan: initialPlan,
+        locale: ruLocale,
+        turnCount: 0,
+      );
+      expect(zeroWithPlan.validate().isValid, isFalse);
+
+      final badIds = DiscoverySessionState.fromJson(const {
+        'active_plan': null,
+        'locale': null,
+        'previous_result_ids': [0, -10, 5, 5],
+        'selected_result_ids': [-1],
+        'excluded_result_ids': [42, 42],
+        'turn_count': 0,
+      });
+      final validation = badIds.validate();
+      expect(validation.isValid, isFalse);
+      expect(validation.errors.length, 5);
     });
   });
 }

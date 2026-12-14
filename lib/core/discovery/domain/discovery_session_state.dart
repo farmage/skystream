@@ -9,6 +9,13 @@ import 'media_search_plan.dart';
 /// The app — never the LLM — owns active filters, shown/selected/excluded
 /// TMDB IDs, and session lifecycle transitions (`NEW`, `PATCH`, `REPLACE`,
 /// `RESET`).
+///
+/// Exclusion semantics (C1-03):
+/// - [MediaSearchPlan.excludedIds] represents exclusions scoped to the current
+///   search plan (replaceable or clearable via `PATCH` with `excluded_ids: []`).
+/// - [excludedResultIds] represents accumulated user-level session exclusions
+///   (e.g. "already seen these").
+/// - [effectiveExcludedIds] returns the deduplicated union used by executors.
 @immutable
 class DiscoverySessionState {
   final MediaSearchPlan? activePlan;
@@ -30,6 +37,16 @@ class DiscoverySessionState {
   static const DiscoverySessionState empty = DiscoverySessionState();
 
   bool get hasActiveSession => activePlan != null;
+
+  /// Effective TMDB IDs excluded when executing [activePlan]: the deduplicated
+  /// union of accumulated session [excludedResultIds] and the current plan's
+  /// [MediaSearchPlan.excludedIds].
+  List<int> get effectiveExcludedIds => List.unmodifiable(
+    _dedupeIds([
+      ...excludedResultIds,
+      ...(activePlan?.excludedIds ?? const <int>[]),
+    ]),
+  );
 
   factory DiscoverySessionState.fromJson(Map<String, dynamic> json) {
     final rawPlan = json['active_plan'];
@@ -63,25 +80,56 @@ class DiscoverySessionState {
     'turn_count': turnCount,
   };
 
+  /// Validates session invariants locally in Dart (C1-05).
+  SearchPlanValidationResult validate() {
+    final errors = <String>[];
+
+    if (turnCount < 0) {
+      errors.add('turn_count ($turnCount) cannot be negative');
+    }
+    if (activePlan == null && turnCount != 0) {
+      errors.add('turn_count must be 0 when active_plan is null');
+    }
+    if (activePlan != null && turnCount < 1) {
+      errors.add('turn_count must be >= 1 when active_plan is present');
+    }
+
+    _validateIdList(previousResultIds, 'previous_result_ids', errors);
+    _validateIdList(selectedResultIds, 'selected_result_ids', errors);
+    _validateIdList(excludedResultIds, 'excluded_result_ids', errors);
+
+    if (activePlan != null) {
+      final planValidation = activePlan!.validate();
+      for (final err in planValidation.errors) {
+        errors.add('active_plan: $err');
+      }
+    }
+
+    return SearchPlanValidationResult(List.unmodifiable(errors));
+  }
+
   /// Starts a brand-new independent session (`NEW`), discarding all prior
-  /// history, shown items, and exclusions.
+  /// history, shown items, exclusions, and previous session locale (C1-04).
+  ///
+  /// Requires an explicit [locale] from the application/Session Manager so
+  /// settings never leak from a previous independent session.
   DiscoverySessionState startNew(
     MediaSearchPlan plan, {
-    DiscoveryLocale? locale,
+    required DiscoveryLocale locale,
   }) {
     return DiscoverySessionState(
       activePlan: plan,
-      locale: locale ?? this.locale,
+      locale: locale,
       previousResultIds: const [],
       selectedResultIds: const [],
-      excludedResultIds: List.unmodifiable(_dedupeIds(plan.excludedIds)),
+      excludedResultIds: const [],
       turnCount: 1,
     );
   }
 
   /// Replaces the active search task within the same conversational session
   /// (`REPLACE`), preserving session continuity (`turnCount`, `locale`, and
-  /// prior exclusions/selections).
+  /// accumulated user exclusions/selections).
   DiscoverySessionState replacePlan(
     MediaSearchPlan plan, {
     DiscoveryLocale? locale,
@@ -91,16 +139,20 @@ class DiscoverySessionState {
       locale: locale ?? this.locale,
       previousResultIds: previousResultIds,
       selectedResultIds: selectedResultIds,
-      excludedResultIds: List.unmodifiable(
-        _dedupeIds([...excludedResultIds, ...plan.excludedIds]),
-      ),
+      excludedResultIds: excludedResultIds,
       turnCount: turnCount + 1,
     );
   }
 
   /// Applies a 3-state [MediaSearchPlanPatch] to the active plan (`PATCH`).
   ///
-  /// Throws a [StateError] if called when no active plan exists.
+  /// - Throws [StateError] when no active plan exists (never silently starts
+  ///   a `NEW` session).
+  /// - Throws [ArgumentError] if [patch] specifies a non-patch lifecycle
+  ///   operation (`new`, `replace`, `reset`) or unsupported `schema_version`.
+  /// - Keeps [excludedResultIds] (user history) distinct from
+  ///   [MediaSearchPlan.excludedIds] (plan-scoped exclusions), so patching
+  ///   `excluded_ids: []` clears plan exclusions without erasing user history.
   DiscoverySessionState applyPatch(
     MediaSearchPlanPatch patch, {
     DiscoveryLocale? locale,
@@ -112,20 +164,12 @@ class DiscoverySessionState {
       );
     }
     final patchedPlan = current.applyPatch(patch);
-    final nextExcluded = patch.excludedIds.isPresent
-        ? List<int>.unmodifiable(
-            _dedupeIds([
-              ...excludedResultIds,
-              ...(patch.excludedIds.value ?? const <int>[]),
-            ]),
-          )
-        : excludedResultIds;
     return DiscoverySessionState(
       activePlan: patchedPlan,
       locale: locale ?? this.locale,
       previousResultIds: previousResultIds,
       selectedResultIds: selectedResultIds,
-      excludedResultIds: nextExcluded,
+      excludedResultIds: excludedResultIds,
       turnCount: turnCount + 1,
     );
   }
@@ -133,24 +177,32 @@ class DiscoverySessionState {
   /// Clears the entire session (`RESET`).
   DiscoverySessionState reset() => DiscoverySessionState.empty;
 
-  /// Dispatches a full [MediaSearchPlan] transition according to its
-  /// [MediaSearchPlan.sessionOperation].
+  /// Dispatches a full [MediaSearchPlan] lifecycle transition (`NEW`,
+  /// `REPLACE`, or `RESET`).
   ///
-  /// For [SessionOperation.patch], prefer [applyPatch] with a
-  /// [MediaSearchPlanPatch] so omitted fields are preserved accurately.
+  /// Rejects [SessionOperation.patch] with a [StateError] (C1-01): partial
+  /// updates must go through [applyPatch] with a [MediaSearchPlanPatch] so
+  /// 3-state semantics are preserved and `PATCH` never degrades to `REPLACE`.
   DiscoverySessionState applyPlan(
     MediaSearchPlan plan, {
     DiscoveryLocale? locale,
   }) {
-    return switch (plan.sessionOperation) {
-      SessionOperation.newSession => startNew(plan, locale: locale),
-      SessionOperation.replace => replacePlan(plan, locale: locale),
-      SessionOperation.reset => reset(),
-      SessionOperation.patch =>
-        activePlan == null
-            ? startNew(plan, locale: locale)
-            : replacePlan(plan, locale: locale),
-    };
+    switch (plan.sessionOperation) {
+      case SessionOperation.newSession:
+        if (locale == null) {
+          throw ArgumentError.notNull('locale');
+        }
+        return startNew(plan, locale: locale);
+      case SessionOperation.replace:
+        return replacePlan(plan, locale: locale);
+      case SessionOperation.reset:
+        return reset();
+      case SessionOperation.patch:
+        throw StateError(
+          'SessionOperation.patch requires applyPatch(MediaSearchPlanPatch); '
+          'applyPlan() only accepts new, replace, or reset.',
+        );
+    }
   }
 
   /// Records newly displayed TMDB IDs so follow-up "show more" queries can
@@ -182,7 +234,8 @@ class DiscoverySessionState {
     );
   }
 
-  /// Adds TMDB IDs to the session exclusion list (e.g. "already seen these").
+  /// Adds TMDB IDs to the accumulated user-level exclusion history
+  /// (e.g. "already seen these").
   DiscoverySessionState excludeResults(Iterable<int> tmdbIds) {
     return DiscoverySessionState(
       activePlan: activePlan,
@@ -194,6 +247,21 @@ class DiscoverySessionState {
       ),
       turnCount: turnCount,
     );
+  }
+
+  static void _validateIdList(
+    List<int> ids,
+    String field,
+    List<String> errors,
+  ) {
+    final seen = <int>{};
+    for (final id in ids) {
+      if (id <= 0) {
+        errors.add('$field contains non-positive TMDB ID: $id');
+      } else if (!seen.add(id)) {
+        errors.add('$field contains duplicate TMDB ID: $id');
+      }
+    }
   }
 
   static List<int> _parseIdList(Object? raw) {

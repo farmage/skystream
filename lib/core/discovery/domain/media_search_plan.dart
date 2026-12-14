@@ -673,6 +673,12 @@ class MediaSearchPlan {
 
   /// Applies [patch] to this plan with strict 3-state field semantics.
   MediaSearchPlan applyPatch(MediaSearchPlanPatch patch) {
+    final patchValidation = patch.validate();
+    if (!patchValidation.isValid) {
+      throw ArgumentError(
+        'Invalid MediaSearchPlanPatch: ${patchValidation.errors.join('; ')}',
+      );
+    }
     final nextIntent = patch.intent.isPresent && patch.intent.value != null
         ? patch.intent.value!
         : intent;
@@ -772,6 +778,82 @@ class MediaSearchPlan {
       errors.add('excluded_ids must contain only positive TMDB IDs');
     }
 
+    errors.addAll(_validateIntentPayload());
+
+    return SearchPlanValidationResult(List.unmodifiable(errors));
+  }
+
+  /// True when [filters] specifies at least one concrete constraint.
+  bool get hasAnyFilter =>
+      filters.genreConcepts.isNotEmpty ||
+      filters.yearFrom != null ||
+      filters.yearTo != null ||
+      filters.minimumRating != null ||
+      filters.minimumVoteCount != null ||
+      filters.originalLanguage != null ||
+      filters.region != null ||
+      filters.sortPreference != null;
+
+  /// True when [recommendation] carries at least one semantic preference cue.
+  bool get hasRecommendationCues =>
+      recommendation.seedEntities.isNotEmpty ||
+      recommendation.moodConcepts.isNotEmpty ||
+      recommendation.keywordConcepts.isNotEmpty;
+
+  /// Validates that [intent] has the minimum semantic payload required to
+  /// execute. Skipped when [needsClarification] is `true` because execution is
+  /// explicitly gated on user clarification.
+  List<String> _validateIntentPayload() {
+    if (needsClarification) return const [];
+    final errors = <String>[];
+    switch (intent) {
+      case SearchIntent.titleSearch:
+        if (entity.title == null || entity.title!.isEmpty) {
+          errors.add('title_search requires entity.title');
+        }
+      case SearchIntent.personSearch:
+        if (entity.personName == null || entity.personName!.isEmpty) {
+          errors.add('person_search requires entity.person_name');
+        }
+      case SearchIntent.franchiseSearch:
+        if (entity.franchiseName == null || entity.franchiseName!.isEmpty) {
+          errors.add('franchise_search requires entity.franchise_name');
+        }
+      case SearchIntent.collectionSearch:
+        if (entity.collectionQuery == null || entity.collectionQuery!.isEmpty) {
+          errors.add('collection_search requires entity.collection_query');
+        }
+      case SearchIntent.filterSearch:
+        if (!hasAnyFilter) {
+          errors.add('filter_search requires at least one filter constraint');
+        }
+      case SearchIntent.recommendation:
+        if (!hasRecommendationCues && !hasAnyFilter) {
+          errors.add(
+            'recommendation requires mood_concepts, keyword_concepts, '
+            'seed_entities, or filters',
+          );
+        }
+      case SearchIntent.followUp:
+        // Session presence is verified via validateAgainstSession().
+        break;
+    }
+    return errors;
+  }
+
+  /// Validates this plan against [hasActiveSession] to enforce session-level
+  /// semantics such as prohibiting standalone `follow_up` execution.
+  SearchPlanValidationResult validateAgainstSession({
+    required bool hasActiveSession,
+  }) {
+    final base = validate();
+    final errors = List<String>.from(base.errors);
+    if (intent == SearchIntent.followUp && !hasActiveSession) {
+      errors.add('follow_up requires an active discovery session');
+    }
+    if (sessionOperation == SessionOperation.patch && !hasActiveSession) {
+      errors.add('session_operation "patch" requires an active session');
+    }
     return SearchPlanValidationResult(List.unmodifiable(errors));
   }
 
@@ -852,7 +934,7 @@ class MediaSearchPlanPatch {
       sessionOperation:
           json.containsKey('session_operation') &&
               json['session_operation'] != null
-          ? PatchValue.value(SessionOperation.parse(json['session_operation']))
+          ? _parsePatchSessionOperation(json['session_operation'])
           : const PatchValue.absent(),
       entity: json['entity'] == null
           ? null
@@ -881,6 +963,29 @@ class MediaSearchPlanPatch {
     );
   }
 
+  /// Validates patch-level invariants (C1-02): a patch must never carry
+  /// incompatible lifecycle operations (`new`, `replace`, `reset`) or an
+  /// unsupported `schema_version`.
+  SearchPlanValidationResult validate() {
+    final errors = <String>[];
+    if (schemaVersion != null &&
+        schemaVersion != MediaSearchPlan.currentSchemaVersion) {
+      errors.add(
+        'Unsupported patch schema_version $schemaVersion '
+        '(expected ${MediaSearchPlan.currentSchemaVersion})',
+      );
+    }
+    if (sessionOperation.isPresent &&
+        sessionOperation.value != null &&
+        sessionOperation.value != SessionOperation.patch) {
+      errors.add(
+        'MediaSearchPlanPatch only permits session_operation "patch", '
+        'got "${sessionOperation.value!.wireValue}"',
+      );
+    }
+    return SearchPlanValidationResult(List.unmodifiable(errors));
+  }
+
   Map<String, dynamic> toJson() => {
     if (schemaVersion != null) 'schema_version': schemaVersion,
     if (intent.isPresent) 'intent': intent.value?.wireValue,
@@ -896,6 +1001,17 @@ class MediaSearchPlanPatch {
     if (clarificationReason.isPresent)
       'clarification_reason': clarificationReason.value,
   };
+}
+
+PatchValue<SessionOperation> _parsePatchSessionOperation(Object? raw) {
+  final op = SessionOperation.parse(raw);
+  if (op != SessionOperation.patch) {
+    throw FormatException(
+      'MediaSearchPlanPatch only allows session_operation "patch", '
+      'got "${op.wireValue}"',
+    );
+  }
+  return PatchValue.value(op);
 }
 
 Map<String, dynamic> _requireMap(Object? raw, String field) {
