@@ -77,7 +77,7 @@ class TmdbHttpFranchiseExecutor implements TmdbFranchiseExecutor {
   );
   static final RegExp _whitespaceRegex = RegExp(r'\s+');
   static final RegExp _collectionSuffixRegex = RegExp(
-    r'\b(collection|film series|movie series|saga|trilogy|коллекция|серия фильмов|colección|série|reihe)\b',
+    r'(?<!\p{L})(collection|film series|movie series|saga|trilogy|коллекция|серия фильмов|colección|série|reihe)(?!\p{L})',
     caseSensitive: false,
     unicode: true,
   );

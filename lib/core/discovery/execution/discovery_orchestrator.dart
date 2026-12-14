@@ -117,10 +117,19 @@ class DefaultDiscoveryOrchestrator implements DiscoveryOrchestrator {
       cancelToken: cancelToken,
     );
 
-    final effectiveLocale =
-        interpretation.detectedQueryLanguage != null &&
-            interpretation.detectedQueryLanguage!.isNotEmpty
-        ? locale.copyWith(queryLanguage: interpretation.detectedQueryLanguage)
+    final detectedLang = interpretation.detectedQueryLanguage
+        ?.trim()
+        .toLowerCase();
+    final uiBaseLang = locale.uiLocale.split('-').first.trim().toLowerCase();
+    final effectiveLocale = (detectedLang != null && detectedLang.isNotEmpty)
+        ? locale.copyWith(
+            queryLanguage: detectedLang,
+            metadataLanguage:
+                (locale.metadataLanguage == locale.uiLocale &&
+                    detectedLang != uiBaseLang)
+                ? detectedLang
+                : locale.metadataLanguage,
+          )
         : locale;
 
     switch (interpretation.status) {

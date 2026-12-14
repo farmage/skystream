@@ -1,20 +1,33 @@
-import 'dart:convert';
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart';
 
 import '../config/gemini_config.dart';
+import '../discovery/ai/gemini_plan_service.dart';
+import '../discovery/domain/domain.dart';
+import '../discovery/execution/collection_executor.dart';
+import '../discovery/execution/discovery_orchestrator.dart';
+import '../discovery/execution/execution_contracts.dart';
+import '../discovery/execution/tmdb_discover_executor.dart';
+import '../discovery/execution/tmdb_franchise_executor.dart';
+import '../discovery/execution/tmdb_person_executor.dart';
+import '../discovery/execution/tmdb_recommendation_executor.dart';
+import '../discovery/execution/tmdb_title_search_executor.dart';
+import '../discovery/session/discovery_session_manager.dart';
 import '../domain/entity/multimedia_item.dart';
 import '../logger/app_logger.dart';
 import 'hdrezka_collections_service.dart';
 import 'tmdb_service.dart';
 
-/// A single structured movie/TV recommendation produced by Gemini.
+/// Legacy compatibility DTO kept while existing UI contracts reference it.
+///
+/// New discovery results populate real TMDB [MultimediaItem] cards directly
+/// via domain executors rather than model-invented recommendation lists.
 class GeminiRecommendation {
   final String title;
   final String originalTitle;
-  final int year;
-  final String mediaType; // 'movie' | 'tv'
+  final int? year;
+  final String mediaType;
   final String reason;
 
   const GeminiRecommendation({
@@ -26,25 +39,21 @@ class GeminiRecommendation {
   });
 
   factory GeminiRecommendation.fromJson(Map<String, dynamic> json) {
-    final rawType = (json['media_type'] as String? ?? 'movie').toLowerCase();
+    final rawType = (json['media_type'] as String? ?? 'movie')
+        .trim()
+        .toLowerCase();
     return GeminiRecommendation(
       title: (json['title'] as String? ?? '').trim(),
       originalTitle: (json['original_title'] as String? ?? '').trim(),
-      year: (json['year'] as num?)?.toInt() ?? 0,
-      mediaType: rawType == 'tv' ? 'tv' : 'movie',
+      year: (json['year'] as num?)?.toInt(),
+      mediaType: rawType == 'tv' || rawType == 'series' ? 'tv' : 'movie',
       reason: (json['reason'] as String? ?? '').trim(),
     );
   }
-
-  Map<String, dynamic> toHistoryJson() => {
-    'title': title,
-    'original_title': originalTitle,
-    'year': year,
-    'media_type': mediaType,
-  };
 }
 
-/// One completed user→model exchange stored in the in-memory discovery session.
+/// Deprecated compatibility record from the pre-C6 history model.
+@Deprecated('Use DiscoverySessionState via DiscoverySessionManager instead')
 class GeminiDiscoveryTurn {
   final String query;
   final String summary;
@@ -57,21 +66,9 @@ class GeminiDiscoveryTurn {
     required this.recommendations,
     this.collectionIds = const [],
   });
-
-  /// Compact JSON representation sent back as the `model` turn in multi-turn
-  /// Gemini `contents` so follow-up prompts ("already seen these", "only from
-  /// the last 2 years", etc.) retain exact awareness of prior recommendations.
-  String toModelHistoryText() => jsonEncode({
-    'is_discovery': true,
-    'is_follow_up': false,
-    'summary': summary,
-    'collection_ids': collectionIds,
-    'recommendations': recommendations.map((r) => r.toHistoryJson()).toList(),
-  });
 }
 
-/// Result of a Gemini AI discovery query, resolved to real TMDB cards and
-/// optionally matched curated HDRezka collections.
+/// Legacy UI adapter result returned by [GeminiDiscoveryService.discover].
 class GeminiDiscoveryResult {
   final bool isDiscovery;
   final bool isFollowUp;
@@ -79,6 +76,9 @@ class GeminiDiscoveryResult {
   final List<GeminiRecommendation> recommendations;
   final List<MultimediaItem> items;
   final List<HdrezkaCollection> collections;
+  final String? clarificationReason;
+  final String? errorCode;
+  final List<String> warnings;
 
   const GeminiDiscoveryResult({
     this.isDiscovery = false,
@@ -87,60 +87,106 @@ class GeminiDiscoveryResult {
     required this.recommendations,
     required this.items,
     this.collections = const [],
+    this.clarificationReason,
+    this.errorCode,
+    this.warnings = const [],
   });
+
+  bool get isEmpty => items.isEmpty && collections.isEmpty;
 }
 
-/// Calls the official Gemini Developer API (`generativelanguage.googleapis.com`)
-/// with JSON Structured Outputs to classify intent and interpret natural-language
-/// movie/show discovery requests (including multi-turn refinements in memory),
-/// then resolves each recommendation against [TmdbService] so every returned
-/// card has a real TMDB ID, poster, backdrop, and rating.
+/// Backwards-compatible Facade over SkyStream's language-independent Discovery
+/// architecture ([DiscoverySessionManager] → [DiscoveryOrchestrator] →
+/// [GeminiPlanService] + verified TMDB / cache-only Collection executors).
+///
+/// Preserves the public contract consumed by `search_provider.dart`,
+/// `search_sources.dart`, and `search_screen.dart` without touching TV UI.
 class GeminiDiscoveryService {
   GeminiDiscoveryService({
-    required TmdbService tmdb,
+    TmdbService? tmdb,
     HdrezkaCollectionsService? collectionsService,
     Dio? dio,
+    Dio? tmdbDio,
+    DiscoverySessionManager? sessionManager,
+    DiscoveryOrchestrator? orchestrator,
+    CollectionCatalogCache? collectionCache,
+    CollectionCatalogRefreshService? collectionRefresher,
+    Map<String, List<String>> collectionAliases = const {},
     this.maxHistoryTurns = 8,
-  }) : _tmdb = tmdb,
-       _collections = collectionsService,
-       _dio =
-           dio ??
-           Dio(
-             BaseOptions(
-               connectTimeout: const Duration(seconds: 10),
-               receiveTimeout: const Duration(seconds: 18),
-               headers: const {'Content-Type': 'application/json'},
-             ),
-           );
+  }) : _collectionCache = collectionCache ?? CollectionCatalogCache() {
+    _collectionRefresher =
+        collectionRefresher ??
+        (collectionsService != null
+            ? CollectionCatalogRefreshService(
+                cache: _collectionCache,
+                fetcher: ({CancelToken? cancelToken}) => collectionsService
+                    .getAllCollections(cancelToken: cancelToken),
+              )
+            : null);
 
-  final TmdbService _tmdb;
-  final HdrezkaCollectionsService? _collections;
-  final Dio _dio;
+    _collectionExecutor = CacheOnlyCollectionExecutor(
+      cache: _collectionCache,
+      aliasesByCollectionId: collectionAliases,
+    );
+
+    if (sessionManager != null) {
+      _sessionManager = sessionManager;
+    } else {
+      final effectiveOrchestrator =
+          orchestrator ??
+          _buildDefaultOrchestrator(
+            geminiDio: dio,
+            tmdbDio: tmdbDio ?? dio ?? Dio(),
+            collectionExecutor: _collectionExecutor,
+          );
+      _sessionManager = DiscoverySessionManager(
+        orchestrator: effectiveOrchestrator,
+      );
+    }
+  }
+
   final int maxHistoryTurns;
+  final CollectionCatalogCache _collectionCache;
+  late final CollectionCatalogRefreshService? _collectionRefresher;
+  late final CacheOnlyCollectionExecutor _collectionExecutor;
+  late final DiscoverySessionManager _sessionManager;
+  String? _lastSummary;
 
-  final List<GeminiDiscoveryTurn> _history = [];
-
-  static final _cyrillicRegex = RegExp(r'[\u0400-\u04FF]');
-  static final _explicitPrefixRegex = RegExp(
+  static final RegExp _explicitPrefixRegex = RegExp(
     r'^(?:\?|ai:|gemini:)\s*',
     caseSensitive: false,
   );
 
-  /// Read-only view of the active in-memory discovery conversation turns.
-  List<GeminiDiscoveryTurn> get history => List.unmodifiable(_history);
+  /// Deprecated legacy history getter (empty in the session-state model).
+  @Deprecated('Use sessionState and turnCount instead')
+  List<GeminiDiscoveryTurn> get history => const [];
 
-  /// Number of completed turns in the current discovery session.
-  int get turnCount => _history.length;
+  /// Active domain session state managed by [DiscoverySessionManager].
+  DiscoverySessionState get sessionState => _sessionManager.state;
 
-  /// Whether there is an active discovery conversation in memory.
-  bool get hasHistory => _history.isNotEmpty;
+  /// Number of discovery turns retained in the active session.
+  int get turnCount => _sessionManager.turnCount;
 
-  /// Most recent non-empty summary returned by Gemini in this session.
-  String get lastSummary => _history.isEmpty ? '' : _history.last.summary;
+  /// True when an active discovery session exists.
+  bool get hasHistory => _sessionManager.hasActiveSession;
 
-  /// Clears the in-memory discovery conversation history.
+  /// Most recent non-empty summary returned by the orchestrator.
+  String? get lastSummary => _lastSummary;
+
+  /// Cancels any active discovery request and resets the session.
   void clearHistory() {
-    _history.clear();
+    _sessionManager.reset();
+    _lastSummary = null;
+  }
+
+  /// Explicitly refreshes the local HDRezka collection cache without blocking
+  /// ordinary search queries.
+  Future<CollectionRefreshResult?> warmCollectionCache({
+    CancelToken? cancelToken,
+  }) async {
+    final refresher = _collectionRefresher;
+    if (refresher == null) return null;
+    return refresher.refresh(cancelToken: cancelToken);
   }
 
   /// Strips an explicit `?`, `ai:`, or `gemini:` prefix if present.
@@ -152,23 +198,25 @@ class GeminiDiscoveryService {
   static bool hasExplicitPrefix(String query) =>
       _explicitPrefixRegex.hasMatch(query.trim());
 
-  /// Sends [query] together with any in-memory conversation history to Gemini
-  /// Developer API. Gemini itself decides whether [query] is a discovery /
-  /// recommendation / follow-up refinement request (`is_discovery: true`) or a
-  /// plain title lookup (`is_discovery: false`) without hardcoded keyword regexes.
-  ///
-  /// When [query] is a discovery request, recommendations are resolved to real
-  /// TMDB [MultimediaItem] cards and the exchange is appended to the session
-  /// history (or starts a fresh session if the model marks `is_follow_up: false`).
+  /// Executes semantic discovery through [DiscoverySessionManager] and adapts
+  /// the domain result into [GeminiDiscoveryResult] for existing search UI.
   Future<GeminiDiscoveryResult> discover(
     String query, {
     CancelToken? cancelToken,
     String? language,
+    DiscoveryLocale? locale,
   }) async {
-    final apiKey = GeminiConfig.apiKey;
-    final forceDiscovery = hasExplicitPrefix(query);
+    if (!GeminiConfig.isConfigured) {
+      return const GeminiDiscoveryResult(
+        summary: '',
+        recommendations: [],
+        items: [],
+      );
+    }
+
+    final explicitPrefix = hasExplicitPrefix(query);
     final cleanQuery = stripExplicitPrefix(query);
-    if (apiKey.isEmpty || cleanQuery.length < 2) {
+    if (cleanQuery.length < 2) {
       return const GeminiDiscoveryResult(
         summary: '',
         recommendations: [],
@@ -176,441 +224,176 @@ class GeminiDiscoveryService {
       );
     }
 
-    final historySnapshot = List<GeminiDiscoveryTurn>.from(_history);
+    final effectiveLocale = locale ?? _resolveLocale(language);
+    final previousTurns = _sessionManager.turnCount;
 
-    // Load the cached HDRezka collections catalog (fast in-memory hit after
-    // first fetch; fails silently so discovery still works if mirror is down).
-    final catalog = _collections != null
-        ? await _collections
-              .getAllCollections(cancelToken: cancelToken)
-              .catchError((Object _) => const <HdrezkaCollection>[])
-        : const <HdrezkaCollection>[];
-    final catalogById = <String, HdrezkaCollection>{
-      for (final c in catalog) c.id: c,
-    };
-
-    final rawJson = await _requestStructuredRecommendations(
-      apiKey: apiKey,
+    var orchestration = await _sessionManager.runQuery(
       query: cleanQuery,
-      forceDiscovery: forceDiscovery,
-      history: historySnapshot,
-      catalog: catalog,
-      cancelToken: cancelToken,
+      locale: effectiveLocale,
+      titleSearchPolicy: explicitPrefix
+          ? TitleSearchPolicy.execute
+          : TitleSearchPolicy.delegateToExistingSearch,
+      externalCancelToken: cancelToken,
     );
-    if (rawJson == null) {
-      return const GeminiDiscoveryResult(
-        summary: '',
-        recommendations: [],
-        items: [],
+
+    // If the user explicitly asked for a curated collection while the cache
+    // was cold, perform a single decoupled refresh and re-run cache lookup
+    // (ordinary searches still make zero HDRezka calls).
+    if (orchestration.appliedIntent == SearchIntent.collectionSearch &&
+        orchestration.collections.isEmpty &&
+        orchestration.warnings.contains(
+          CacheOnlyCollectionExecutor.catalogUnavailableWarning,
+        ) &&
+        _collectionRefresher != null) {
+      final refreshed = await _collectionRefresher.refresh(
+        cancelToken: cancelToken,
       );
+      if (refreshed.succeeded) {
+        final colQuery =
+            orchestration.session.activePlan?.entity.collectionQuery ??
+            cleanQuery;
+        final retry = await _collectionExecutor.execute(
+          query: colQuery,
+          locale: orchestration.session.locale ?? effectiveLocale,
+          cancelToken: cancelToken,
+        );
+        orchestration = DiscoveryOrchestrationResult(
+          status: retry.status,
+          collections: retry.items,
+          candidates: retry.candidates,
+          session: orchestration.session,
+          appliedIntent: orchestration.appliedIntent,
+          summary: orchestration.summary,
+          errorCode: retry.errorCode,
+          warnings: retry.warnings,
+          metadata: retry.metadata,
+        );
+      }
     }
 
-    final modelIsDiscovery = rawJson['is_discovery'] == true;
-    final isDiscovery = forceDiscovery || modelIsDiscovery;
-    final isFollowUp =
-        historySnapshot.isNotEmpty && (rawJson['is_follow_up'] == true);
-    final summary = (rawJson['summary'] as String? ?? '').trim();
-
-    if (!isDiscovery) {
-      // Plain title search — do not emit a Gemini AI row and leave any active
-      // discovery conversation intact so the user can return to it if desired.
+    // Delegated plain title search: let SkyStream's standard providers own it.
+    if (orchestration.metadata['delegated_to_existing_search'] == true) {
       return GeminiDiscoveryResult(
         isDiscovery: false,
         isFollowUp: false,
-        summary: summary,
+        summary: orchestration.summary,
         recommendations: const [],
         items: const [],
       );
     }
 
-    // Resolve up to 3 curated HDRezka collections selected by Gemini.
-    final matchedCollections = <HdrezkaCollection>[];
-    final seenCollectionIds = <String>{};
-    final rawCollectionIds = rawJson['collection_ids'];
-    if (rawCollectionIds is List) {
-      for (final entry in rawCollectionIds) {
-        final id = entry?.toString().trim() ?? '';
-        if (id.isEmpty || !seenCollectionIds.add(id)) continue;
-        final col = catalogById[id];
-        if (col != null) {
-          matchedCollections.add(col);
-          if (matchedCollections.length >= 3) break;
-        }
-      }
-    }
-
-    final rawRecs = rawJson['recommendations'];
-    final recommendations = <GeminiRecommendation>[
-      if (rawRecs is List)
-        for (final entry in rawRecs)
-          if (entry is Map)
-            GeminiRecommendation.fromJson(Map<String, dynamic>.from(entry)),
-    ].where((r) => r.title.isNotEmpty || r.originalTitle.isNotEmpty).toList();
-
-    if (recommendations.isEmpty && matchedCollections.isEmpty) {
+    // Session reset: clear summary cleanly.
+    if (orchestration.metadata['session_reset'] == true) {
+      _lastSummary = null;
       return GeminiDiscoveryResult(
-        isDiscovery: true,
-        isFollowUp: isFollowUp,
-        summary: summary,
+        isDiscovery: false,
+        isFollowUp: false,
+        summary: orchestration.summary,
         recommendations: const [],
         items: const [],
       );
     }
 
-    final effectiveLang =
-        language ?? (_cyrillicRegex.hasMatch(cleanQuery) ? 'ru-RU' : 'en-US');
-
-    final resolved = recommendations.isEmpty
-        ? const <MultimediaItem?>[]
-        : await Future.wait(
-            recommendations.map(
-              (rec) => _resolveRecommendation(rec, language: effectiveLang),
-            ),
-          );
-
-    final seenIds = <int>{};
-    final items = <MultimediaItem>[];
-    for (final item in resolved) {
-      if (item == null || item.tmdbId == null) continue;
-      if (seenIds.add(item.tmdbId!)) {
-        items.add(item);
-      }
-    }
-
-    // Update in-memory conversation history only if not cancelled.
-    if (!(cancelToken?.isCancelled ?? false)) {
-      if (historySnapshot.isNotEmpty && !isFollowUp) {
-        _history.clear();
-      }
-      _history.add(
-        GeminiDiscoveryTurn(
-          query: cleanQuery,
-          summary: summary,
-          recommendations: recommendations,
-          collectionIds: matchedCollections.map((c) => c.id).toList(),
-        ),
+    if (orchestration.status == DiscoveryExecutionStatus.failed) {
+      talker.warning(
+        'GeminiDiscoveryService: discovery failed '
+        '(${orchestration.errorCode}): ${orchestration.warnings.join(', ')}',
       );
-      if (_history.length > maxHistoryTurns) {
-        _history.removeRange(0, _history.length - maxHistoryTurns);
-      }
+      return GeminiDiscoveryResult(
+        isDiscovery: false,
+        isFollowUp: false,
+        summary: '',
+        recommendations: const [],
+        items: const [],
+        errorCode: orchestration.errorCode,
+        warnings: orchestration.warnings,
+      );
     }
+
+    if (orchestration.summary.isNotEmpty) {
+      _lastSummary = orchestration.summary;
+    }
+
+    final isFollowUp =
+        previousTurns > 0 && orchestration.session.turnCount > previousTurns;
+
+    final stampedItems = List<MultimediaItem>.unmodifiable([
+      for (final item in orchestration.items) _stampGeminiItem(item),
+    ]);
 
     return GeminiDiscoveryResult(
       isDiscovery: true,
       isFollowUp: isFollowUp,
-      summary: summary,
-      recommendations: recommendations,
-      items: items,
-      collections: matchedCollections,
+      summary: orchestration.summary,
+      recommendations: const [],
+      items: stampedItems,
+      collections: orchestration.collections,
+      clarificationReason: orchestration.clarificationReason,
+      warnings: orchestration.warnings,
     );
   }
 
-  Future<Map<String, dynamic>?> _requestStructuredRecommendations({
-    required String apiKey,
-    required String query,
-    required bool forceDiscovery,
-    required List<GeminiDiscoveryTurn> history,
-    required List<HdrezkaCollection> catalog,
-    CancelToken? cancelToken,
-  }) async {
-    final nowYear = DateTime.now().year;
-    final contents = <Map<String, dynamic>>[
-      for (final turn in history) ...[
-        {
-          'role': 'user',
-          'parts': [
-            {'text': turn.query},
-          ],
-        },
-        {
-          'role': 'model',
-          'parts': [
-            {'text': turn.toModelHistoryText()},
-          ],
-        },
-      ],
-      {
-        'role': 'user',
-        'parts': [
-          {
-            'text': forceDiscovery
-                ? '[EXPLICIT AI DISCOVERY REQUEST] $query'
-                : query,
-          },
-        ],
-      },
-    ];
-
-    final catalogSection = catalog.isEmpty
-        ? ''
-        : '\nCurated HDRezka Collections Catalog (format "ID: Title (count)"):\n'
-            '${catalog.map((c) => c.toCatalogLine()).join('\n')}\n'
-            'Collection matching rules:\n'
-            '- When is_discovery = true and 1 to 3 collections from the catalog above genuinely match '
-            'the user topic, mood, franchise, studio, theme, or year (or when the user asks for a '
-            'collection / подборка / коллекция), include their exact IDs in collection_ids.\n'
-            '- Only use exact IDs present in the catalog above. If no collection fits well, return collection_ids = [].\n'
-            '- When is_discovery = false, always return collection_ids = [].';
-
-    final payload = <String, dynamic>{
-      'contents': contents,
-      'systemInstruction': {
-        'parts': [
-          {
-            'text':
-                'You are a smart movie and TV show discovery assistant inside a TV streaming app. '
-                'Current year: $nowYear.\n'
-                'First, classify the latest user message:\n'
-                '- Set is_discovery = false, collection_ids = [], and recommendations = [] ONLY when the user typed '
-                'a bare movie/TV title or bare person name with NO natural-language request or command words '
-                '(e.g. "Die Hard", "Breaking Bad", "Матрица", "Чародеи", "Интерстеллар", "Ёлки", "Кристофер Нолан") '
-                'AND the message does NOT start with [EXPLICIT AI DISCOVERY REQUEST].\n'
-                '- Set is_discovery = true when:\n'
-                '  1. The message starts with [EXPLICIT AI DISCOVERY REQUEST], OR\n'
-                '  2. The message is a natural-language phrase, question, or command in any language — INCLUDING '
-                'requests to show/list all parts of a franchise, saga, series, or actor/director filmography '
-                '(e.g. "покажи всю серию Ёлки", "все части Гарри Поттера", "фильмы с Ди Каприо", '
-                '"show all Die Hard movies", "Marvel movies in order"), OR\n'
-                '  3. The user asks for recommendations, advice, collections/compilations (подборки/коллекции), '
-                'mood/genre/theme/year/rating filtering, or similar titles, OR\n'
-                '  4. Prior conversation turns exist and the latest message refines, narrows, rejects, or '
-                'continues them (e.g. "already seen these", "newer", "last 2 years", "more", "something lighter", '
-                '"нет, это я уже видел", "за последние пару лет", "поновее", "только сериалы", "еще").\n'
-                'Second, set is_follow_up:\n'
-                '- Set is_follow_up = true if prior turns exist and this message refines or builds on them.\n'
-                '- Set is_follow_up = false if there are no prior turns OR the user starts an unrelated new topic.\n'
-                'When is_discovery = true:\n'
-                '- Return 8 to 12 real, well-known, high-quality movie or TV show recommendations matching the full '
-                'intent across the conversation (when asked for all parts of a franchise/series, return them in '
-                'chronological release order, up to 12 titles).\n'
-                '- If is_follow_up = true, DO NOT repeat titles already recommended in earlier model turns '
-                'unless the user explicitly asks to keep them.\n'
-                '- Always provide the exact localized title in the user language, the exact original_title '
-                '(as listed on TMDB), the exact release year, media_type ("movie" or "tv"), a concise '
-                '1-sentence reason in the user language, and a short summary in the user language describing '
-                'the selection.'
-                '$catalogSection',
-          },
-        ],
-      },
-      'generationConfig': {
-        'responseMimeType': 'application/json',
-        'responseSchema': {
-          'type': 'OBJECT',
-          'properties': {
-            'is_discovery': {'type': 'BOOLEAN'},
-            'is_follow_up': {'type': 'BOOLEAN'},
-            'summary': {'type': 'STRING'},
-            'collection_ids': {
-              'type': 'ARRAY',
-              'items': {'type': 'STRING'},
-            },
-            'recommendations': {
-              'type': 'ARRAY',
-              'items': {
-                'type': 'OBJECT',
-                'properties': {
-                  'title': {'type': 'STRING'},
-                  'original_title': {'type': 'STRING'},
-                  'year': {'type': 'INTEGER'},
-                  'media_type': {
-                    'type': 'STRING',
-                    'enum': ['movie', 'tv'],
-                  },
-                  'reason': {'type': 'STRING'},
-                },
-                'required': [
-                  'title',
-                  'original_title',
-                  'year',
-                  'media_type',
-                  'reason',
-                ],
-              },
-            },
-          },
-          'required': [
-            'is_discovery',
-            'is_follow_up',
-            'summary',
-            'collection_ids',
-            'recommendations',
-          ],
-        },
-        'temperature': 0.5,
-      },
-    };
-
-    final models = <String>[
-      GeminiConfig.defaultModel,
-      if (GeminiConfig.fallbackModel != GeminiConfig.defaultModel)
-        GeminiConfig.fallbackModel,
-    ];
-
-    for (var i = 0; i < models.length; i++) {
-      final model = models[i];
-      final url =
-          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent';
-      try {
-        final response = await _dio.post<Map<String, dynamic>>(
-          url,
-          queryParameters: {'key': apiKey},
-          data: payload,
-          cancelToken: cancelToken,
-        );
-        final parsed = _extractJsonPayload(response.data);
-        if (parsed != null) return parsed;
-      } on DioException catch (e) {
-        if (CancelToken.isCancel(e)) rethrow;
-        final status = e.response?.statusCode;
-        final hasNext = i + 1 < models.length;
-        if (hasNext && (status == 404 || status == 400 || status == 503)) {
-          talker.warning(
-            'GeminiDiscovery: model $model returned HTTP $status, '
-            'retrying with ${models[i + 1]}',
-          );
-          continue;
-        }
-        talker.warning(
-          'GeminiDiscovery: request failed ($status): ${e.message}',
-        );
-        return null;
-      } catch (e) {
-        talker.warning('GeminiDiscovery: unexpected error: $e');
-        return null;
-      }
-    }
-    return null;
+  static DefaultDiscoveryOrchestrator _buildDefaultOrchestrator({
+    required Dio? geminiDio,
+    required Dio tmdbDio,
+    required CollectionExecutor collectionExecutor,
+  }) {
+    final discoverExecutor = TmdbHttpDiscoverExecutor(dio: tmdbDio);
+    return DefaultDiscoveryOrchestrator(
+      planService: GeminiHttpPlanService(dio: geminiDio),
+      titleExecutor: TmdbHttpTitleSearchExecutor(dio: tmdbDio),
+      personExecutor: TmdbHttpPersonExecutor(dio: tmdbDio),
+      franchiseExecutor: TmdbHttpFranchiseExecutor(dio: tmdbDio),
+      discoverExecutor: discoverExecutor,
+      recommendationExecutor: TmdbHttpRecommendationExecutor(
+        dio: tmdbDio,
+        discoverFallback: discoverExecutor,
+      ),
+      collectionExecutor: collectionExecutor,
+    );
   }
 
-  Map<String, dynamic>? _extractJsonPayload(Map<String, dynamic>? body) {
-    if (body == null) return null;
-    final candidates = body['candidates'];
-    if (candidates is! List || candidates.isEmpty) return null;
-    final first = candidates.first;
-    if (first is! Map) return null;
-    final content = first['content'];
-    if (content is! Map) return null;
-    final parts = content['parts'];
-    if (parts is! List || parts.isEmpty) return null;
+  static DiscoveryLocale _resolveLocale(String? explicitLanguage) {
+    final platformLocale = PlatformDispatcher.instance.locale;
+    final platformLang = platformLocale.languageCode.trim().isNotEmpty
+        ? platformLocale.languageCode.trim().toLowerCase()
+        : 'en';
+    final platformCountry = platformLocale.countryCode?.trim();
+    final uiTag = (platformCountry != null && platformCountry.isNotEmpty)
+        ? '$platformLang-${platformCountry.toUpperCase()}'
+        : platformLang;
 
-    final buffer = StringBuffer();
-    for (final part in parts) {
-      if (part is Map && part['text'] is String) {
-        buffer.write(part['text']);
-      }
-    }
-    var text = buffer.toString().trim();
-    if (text.isEmpty) return null;
-
-    // Strip markdown fences defensively even though responseMimeType is JSON.
-    if (text.startsWith('```')) {
-      final firstNewline = text.indexOf('\n');
-      if (firstNewline != -1) {
-        text = text.substring(firstNewline + 1);
-      }
-      if (text.endsWith('```')) {
-        text = text.substring(0, text.length - 3);
-      }
-      text = text.trim();
+    if (explicitLanguage != null && explicitLanguage.trim().isNotEmpty) {
+      final tag = explicitLanguage.trim();
+      final base = tag.split(RegExp(r'[-_]')).first.toLowerCase();
+      return DiscoveryLocale(
+        uiLocale: uiTag,
+        queryLanguage: base,
+        metadataLanguage: tag,
+      );
     }
 
-    try {
-      final decoded = jsonDecode(text);
-      if (decoded is Map<String, dynamic>) return decoded;
-      if (decoded is Map) return Map<String, dynamic>.from(decoded);
-    } catch (e) {
-      debugPrint('[GeminiDiscovery] JSON parse error: $e');
-    }
-    return null;
+    return DiscoveryLocale(
+      uiLocale: uiTag,
+      queryLanguage: platformLang,
+      metadataLanguage: uiTag,
+    );
   }
 
-  Future<MultimediaItem?> _resolveRecommendation(
-    GeminiRecommendation rec, {
-    required String language,
-  }) async {
-    final desiredType = rec.mediaType == 'tv'
-        ? MultimediaContentType.series
-        : MultimediaContentType.movie;
-
-    final queries = <String>[
-      if (rec.originalTitle.isNotEmpty) rec.originalTitle,
-      if (rec.title.isNotEmpty && rec.title != rec.originalTitle) rec.title,
-    ];
-
-    List<MultimediaItem> candidates = const [];
-    for (final q in queries) {
-      try {
-        final found = await _tmdb.multiSearch(
-          query: q,
-          language: language,
-          page: 1,
-        );
-        if (found.isNotEmpty) {
-          candidates = found;
-          break;
-        }
-      } catch (_) {}
-    }
-    if (candidates.isEmpty) return null;
-
-    MultimediaItem? best;
-    var bestScore = -1;
-    final normTitle = rec.title.toLowerCase();
-    final normOrig = rec.originalTitle.toLowerCase();
-
-    for (final c in candidates) {
-      if (c.tmdbId == null) continue;
-      var score = 0;
-      if (c.contentType == desiredType) score += 20;
-      if (rec.year > 0 && c.year != null) {
-        final diff = (c.year! - rec.year).abs();
-        if (diff == 0) {
-          score += 30;
-        } else if (diff == 1) {
-          score += 18;
-        } else if (diff <= 3) {
-          score += 5;
-        }
-      }
-      final cTitle = c.title.toLowerCase();
-      if (cTitle == normTitle || cTitle == normOrig) {
-        score += 25;
-      } else if (cTitle.contains(normTitle) ||
-          (normOrig.isNotEmpty && cTitle.contains(normOrig))) {
-        score += 10;
-      }
-      if (c.posterUrl.isNotEmpty) score += 5;
-
-      if (score > bestScore) {
-        bestScore = score;
-        best = c;
-      }
-    }
-
-    if (best == null) return null;
-
-    final overview = best.description?.trim() ?? '';
-    final combinedDescription = rec.reason.isNotEmpty
-        ? (overview.isNotEmpty ? '${rec.reason}\n\n$overview' : rec.reason)
-        : best.description;
-
+  static MultimediaItem _stampGeminiItem(MultimediaItem item) {
     return MultimediaItem(
-      title: best.title,
-      url: best.url,
-      posterUrl: best.posterUrl,
-      bannerUrl: best.bannerUrl,
-      logoUrl: best.logoUrl,
-      description: combinedDescription,
-      contentType: best.contentType,
+      title: item.title,
+      url: item.url,
+      posterUrl: item.posterUrl,
+      bannerUrl: item.bannerUrl,
+      logoUrl: item.logoUrl,
+      description: item.description,
+      contentType: item.contentType,
       provider: 'gemini_ai',
-      year: best.year ?? (rec.year > 0 ? rec.year : null),
-      score: best.score,
-      imdbRating: best.imdbRating,
-      kpRating: best.kpRating,
-      rezkaRating: best.rezkaRating,
-      tmdbId: best.tmdbId,
-      imdbId: best.imdbId,
+      year: item.year,
+      score: item.score,
+      tmdbId: item.tmdbId,
+      imdbId: item.imdbId,
       source: 'gemini_ai',
     );
   }

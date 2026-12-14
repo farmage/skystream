@@ -3,40 +3,26 @@ import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:skystream/core/config/gemini_config.dart';
+import 'package:skystream/core/config/tmdb_config.dart';
+import 'package:skystream/core/discovery/domain/domain.dart';
 import 'package:skystream/core/domain/entity/multimedia_item.dart';
 import 'package:skystream/core/services/gemini_discovery_service.dart';
 import 'package:skystream/core/services/hdrezka_collections_service.dart';
-import 'package:skystream/core/services/tmdb_service.dart';
-
-class _FakeTmdb implements TmdbService {
-  _FakeTmdb(this.byQuery);
-
-  final Map<String, List<MultimediaItem>> byQuery;
-  final calls = <String>[];
-
-  @override
-  Future<List<MultimediaItem>> multiSearch({
-    required String query,
-    String language = 'en-US',
-    int page = 1,
-  }) async {
-    calls.add('$query|$language');
-    return byQuery[query] ?? const [];
-  }
-
-  @override
-  noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
-}
 
 class _FakeCollectionsService extends HdrezkaCollectionsService {
   _FakeCollectionsService(this._items);
 
   final List<HdrezkaCollection> _items;
+  int fetchCalls = 0;
 
   @override
   Future<List<HdrezkaCollection>> getAllCollections({
     CancelToken? cancelToken,
-  }) async => _items;
+    bool forceRefresh = false,
+  }) async {
+    fetchCalls++;
+    return _items;
+  }
 }
 
 class _FakeAdapter implements HttpClientAdapter {
@@ -49,261 +35,344 @@ class _FakeAdapter implements HttpClientAdapter {
     RequestOptions options,
     Stream<List<int>>? requestStream,
     Future<void>? cancelFuture,
-  ) async => handler(options);
+  ) async {
+    if (options.cancelToken?.isCancelled ?? false) {
+      throw DioException(
+        requestOptions: options,
+        type: DioExceptionType.cancel,
+      );
+    }
+    return handler(options);
+  }
 
   @override
   void close({bool force = false}) {}
 }
 
-ResponseBody _geminiJsonResponse(Map<String, dynamic> structured) {
+ResponseBody _json(Map<String, dynamic> data, {int statusCode = 200}) {
   return ResponseBody.fromString(
-    jsonEncode({
-      'candidates': [
-        {
-          'content': {
-            'parts': [
-              {'text': jsonEncode(structured)},
-            ],
-          },
-        },
-      ],
-    }),
-    200,
+    jsonEncode(data),
+    statusCode,
     headers: {
-      Headers.contentTypeHeader: [Headers.jsonContentType],
+      Headers.contentTypeHeader: ['application/json; charset=utf-8'],
     },
   );
 }
 
-void main() {
-  tearDown(() => GeminiConfig.setUserApiKey(''));
+ResponseBody _geminiPlan(Map<String, dynamic> plan) => _json({
+  'candidates': [
+    {
+      'content': {
+        'parts': [
+          {'text': jsonEncode(plan)},
+        ],
+      },
+    },
+  ],
+});
 
-  group('GeminiDiscoveryService explicit prefix helpers', () {
-    test('detects and strips ?, ai:, and gemini: prefixes', () {
-      expect(GeminiDiscoveryService.hasExplicitPrefix('? Die Hard'), isTrue);
+void main() {
+  setUp(() {
+    GeminiConfig.setUserApiKey('test-gemini-key');
+    TmdbConfig.setUserApiKey('test-tmdb-key');
+  });
+
+  tearDown(() {
+    GeminiConfig.setUserApiKey('');
+    TmdbConfig.setUserApiKey('');
+  });
+
+  group('GeminiDiscoveryService prefix helpers', () {
+    test('detects and strips explicit ?, ai:, and gemini: prefixes', () {
+      expect(GeminiDiscoveryService.hasExplicitPrefix('? Dune'), isTrue);
+      expect(GeminiDiscoveryService.hasExplicitPrefix('ai: sci-fi'), isTrue);
       expect(
-        GeminiDiscoveryService.stripExplicitPrefix('? Die Hard'),
-        'Die Hard',
-      );
-      expect(
-        GeminiDiscoveryService.hasExplicitPrefix('ai: cozy winter comedy'),
+        GeminiDiscoveryService.hasExplicitPrefix('GEMINI: comedies'),
         isTrue,
       );
+      expect(GeminiDiscoveryService.hasExplicitPrefix('Dune'), isFalse);
+
+      expect(GeminiDiscoveryService.stripExplicitPrefix('? Dune'), 'Dune');
       expect(
-        GeminiDiscoveryService.stripExplicitPrefix('ai: cozy winter comedy'),
-        'cozy winter comedy',
+        GeminiDiscoveryService.stripExplicitPrefix('ai:  sci-fi'),
+        'sci-fi',
       );
       expect(
-        GeminiDiscoveryService.hasExplicitPrefix('GEMINI: sci-fi'),
-        isTrue,
+        GeminiDiscoveryService.stripExplicitPrefix('gemini: comedies'),
+        'comedies',
       );
-      expect(GeminiDiscoveryService.hasExplicitPrefix('Die Hard'), isFalse);
     });
   });
 
-  group('GeminiDiscoveryService multi-turn discovery', () {
-    test(
-      'falls back on 404, keeps in-memory history across follow-ups, skips plain titles, and resets on new topic',
-      () async {
-        GeminiConfig.setUserApiKey('test-key');
+  group('GeminiDiscoveryService C7 Facade integration', () {
+    test('delegates bare titleSearch without calling TMDB or HDRezka, and executes explicit ? prefix', () async {
+      final tmdbPaths = <String>[];
+      final geminiDio = Dio()
+        ..httpClientAdapter = _FakeAdapter(
+          (_) => _geminiPlan({
+            'schema_version': 1,
+            'intent': 'title_search',
+            'target': 'movie',
+            'session_operation': 'new',
+            'detected_query_language': 'en',
+            'summary': 'Title lookup for Dune',
+            'clear_fields': <String>[],
+            'entity': {'title': 'Dune'},
+            'filters': <String, Object?>{},
+            'recommendation': <String, Object?>{},
+            'needs_clarification': false,
+          }),
+        );
+      final tmdbDio = Dio()
+        ..httpClientAdapter = _FakeAdapter((options) {
+          tmdbPaths.add(options.path);
+          return _json({
+            'results': [
+              {
+                'id': 438631,
+                'title': 'Dune',
+                'release_date': '2021-09-15',
+                'vote_average': 7.8,
+                'popularity': 100.0,
+              },
+            ],
+          });
+        });
+      final collections = _FakeCollectionsService(const []);
 
-        final requestedPaths = <String>[];
-        final receivedContents = <List<dynamic>>[];
-        var callIndex = 0;
+      final service = GeminiDiscoveryService(
+        dio: geminiDio,
+        tmdbDio: tmdbDio,
+        collectionsService: collections,
+      );
 
-        final dio = Dio()
-          ..httpClientAdapter = _FakeAdapter((options) {
-            requestedPaths.add(options.path);
-            if (callIndex == 0 &&
-                options.path.contains(GeminiConfig.defaultModel)) {
-              return ResponseBody.fromString(
-                jsonEncode({
-                  'error': {'code': 404, 'message': 'not found'},
-                }),
-                404,
-                headers: {
-                  Headers.contentTypeHeader: [Headers.jsonContentType],
-                },
-              );
-            }
+      // 1. Bare title "Dune" -> delegated (isDiscovery=false, 0 TMDB calls, 0 HDRezka calls!)
+      final bare = await service.discover('Dune');
+      expect(bare.isDiscovery, isFalse);
+      expect(bare.items, isEmpty);
+      expect(tmdbPaths, isEmpty);
+      expect(collections.fetchCalls, 0);
+      expect(service.turnCount, 0);
 
-            final data = options.data as Map<String, dynamic>;
-            receivedContents.add(List<dynamic>.from(data['contents'] as List));
-            final currentCall = callIndex++;
+      // 2. Explicit "? Dune" -> executed via TmdbTitleSearchExecutor!
+      final explicit = await service.discover('? Dune');
+      expect(explicit.isDiscovery, isTrue);
+      expect(explicit.items.single.tmdbId, 438631);
+      expect(explicit.items.single.provider, 'gemini_ai');
+      expect(explicit.items.single.source, 'gemini_ai');
+      expect(tmdbPaths, ['/search/movie']);
+      expect(collections.fetchCalls, 0);
+      expect(service.turnCount, 1);
+    });
 
-            if (currentCall == 0) {
-              // Turn 1: initial Christmas discovery query
-              final sysText =
-                  ((((data['systemInstruction'] as Map)['parts'] as List).first
-                      as Map)['text']) as String;
-              expect(sysText, contains('137: Фильмы про Новый год и Рождество (1170)'));
-              return _geminiJsonResponse({
-                'is_discovery': true,
-                'is_follow_up': false,
-                'summary': 'Подборка рождественских фильмов',
-                'collection_ids': ['137', '999999'],
-                'recommendations': [
-                  {
-                    'title': 'Один дома',
-                    'original_title': 'Home Alone',
-                    'year': 1990,
-                    'media_type': 'movie',
-                    'reason': 'Классическая семейная комедия.',
-                  },
-                ],
-              });
-            }
-            if (currentCall == 1) {
-              // Turn 2: follow-up refinement ("already seen, last couple years")
-              return _geminiJsonResponse({
-                'is_discovery': true,
-                'is_follow_up': true,
-                'summary': 'Свежие рождественские фильмы последних лет',
-                'recommendations': [
-                  {
-                    'title': 'Оставленные',
-                    'original_title': 'The Holdovers',
-                    'year': 2023,
-                    'media_type': 'movie',
-                    'reason': 'Тёплая рождественская драмеди.',
-                  },
-                ],
-              });
-            }
-            if (currentCall == 2) {
-              // Turn 3: plain title lookup ("Die Hard") -> is_discovery: false
-              return _geminiJsonResponse({
-                'is_discovery': false,
-                'is_follow_up': false,
-                'summary': '',
-                'recommendations': <Map<String, dynamic>>[],
-              });
-            }
-            // Turn 4: unrelated new topic -> is_follow_up: false resets history
-            return _geminiJsonResponse({
-              'is_discovery': true,
-              'is_follow_up': false,
-              'summary': 'Фильмы про космос',
-              'recommendations': [
+    test('supports multi-turn NEW -> PATCH follow-up with single scoped SessionManager and clearHistory()', () async {
+      var geminiCall = 0;
+      final tmdbCaptured = <Map<String, dynamic>>[];
+
+      final geminiDio = Dio()
+        ..httpClientAdapter = _FakeAdapter((options) {
+          final current = geminiCall++;
+          if (current == 0) {
+            // Turn 1: Spanish filter search (2024 Sci-Fi movies)
+            return _geminiPlan({
+              'schema_version': 1,
+              'intent': 'filter_search',
+              'target': 'movie',
+              'session_operation': 'new',
+              'detected_query_language': 'es',
+              'summary': 'Ciencia ficción de 2024',
+              'clear_fields': <String>[],
+              'entity': <String, Object?>{},
+              'filters': {
+                'genre_concepts': ['science_fiction'],
+                'genre_mode': 'all',
+                'year_from': 2024,
+                'year_to': 2024,
+              },
+              'recommendation': <String, Object?>{},
+              'needs_clarification': false,
+            });
+          }
+          // Turn 2: Follow-up PATCH switching target to TV and raising min rating
+          return _geminiPlan({
+            'schema_version': 1,
+            'intent': 'follow_up',
+            'target': 'tv',
+            'session_operation': 'patch',
+            'detected_query_language': 'es',
+            'summary': 'Solo series de ciencia ficción de 2024 con nota 8+',
+            'clear_fields': <String>[],
+            'entity': <String, Object?>{},
+            'filters': {'minimum_rating': 8.0},
+            'recommendation': <String, Object?>{},
+            'needs_clarification': false,
+          });
+        });
+
+      final tmdbDio = Dio()
+        ..httpClientAdapter = _FakeAdapter((options) {
+          tmdbCaptured.add({'path': options.path, ...options.queryParameters});
+          if (options.path == '/discover/movie') {
+            return _json({
+              'results': [
                 {
-                  'title': 'Интерстеллар',
-                  'original_title': 'Interstellar',
-                  'year': 2014,
-                  'media_type': 'movie',
-                  'reason': 'Эпическая научная фантастика.',
+                  'id': 693134,
+                  'title': 'Dune: Parte Dos',
+                  'release_date': '2024-02-27',
+                  'vote_average': 8.2,
+                  'popularity': 150.0,
                 },
               ],
             });
+          }
+          return _json({
+            'results': [
+              {
+                'id': 106379,
+                'name': 'Fallout',
+                'first_air_date': '2024-04-10',
+                'vote_average': 8.3,
+                'popularity': 160.0,
+              },
+            ],
           });
-
-        final tmdb = _FakeTmdb({
-          'Home Alone': [
-            MultimediaItem(
-              title: 'Один дома (remake)',
-              url: 'tmdb://999',
-              posterUrl: 'https://img/999.jpg',
-              contentType: MultimediaContentType.movie,
-              tmdbId: 999,
-              year: 2021,
-            ),
-            MultimediaItem(
-              title: 'Один дома',
-              url: 'tmdb://771',
-              posterUrl: 'https://img/771.jpg',
-              description: 'TMDB overview',
-              contentType: MultimediaContentType.movie,
-              tmdbId: 771,
-              year: 1990,
-              score: 7.4,
-            ),
-          ],
-          'The Holdovers': [
-            MultimediaItem(
-              title: 'Оставленные',
-              url: 'tmdb://840430',
-              posterUrl: 'https://img/840430.jpg',
-              contentType: MultimediaContentType.movie,
-              tmdbId: 840430,
-              year: 2023,
-              score: 7.9,
-            ),
-          ],
-          'Interstellar': [
-            MultimediaItem(
-              title: 'Интерстеллар',
-              url: 'tmdb://157336',
-              posterUrl: 'https://img/157336.jpg',
-              contentType: MultimediaContentType.movie,
-              tmdbId: 157336,
-              year: 2014,
-              score: 8.4,
-            ),
-          ],
         });
 
-        final collections = _FakeCollectionsService([
-          const HdrezkaCollection(
-            id: '137',
-            title: 'Фильмы про Новый год и Рождество',
-            url: 'https://hdrzk.org/collections/137-filmy-pro-novyy-god-i-rozhdestvo/',
-            coverUrl: 'https://static.hdrezka.ac/i/137.jpg',
-            count: 1170,
-          ),
-        ]);
-        final service = GeminiDiscoveryService(
-          tmdb: tmdb,
-          collectionsService: collections,
-          dio: dio,
-        );
+      final service = GeminiDiscoveryService(dio: geminiDio, tmdbDio: tmdbDio);
 
-        // Turn 1
-        final r1 = await service.discover(
-          'какие рождественские фильмы посоветуешь?',
-        );
-        expect(requestedPaths[0], contains(GeminiConfig.defaultModel));
-        expect(requestedPaths[1], contains(GeminiConfig.fallbackModel));
-        expect(receivedContents[0].length, 1);
-        expect(r1.isDiscovery, isTrue);
-        expect(r1.isFollowUp, isFalse);
-        expect(r1.items.single.tmdbId, 771);
-        expect(r1.collections.length, 1);
-        expect(r1.collections.single.id, '137');
-        expect(service.turnCount, 1);
+      // Turn 1
+      final r1 = await service.discover(
+        'Películas de ciencia ficción de 2024',
+        locale: const DiscoveryLocale(
+          uiLocale: 'en-US',
+          queryLanguage: 'en',
+          metadataLanguage: 'en-US',
+        ),
+      );
+      expect(r1.isDiscovery, isTrue);
+      expect(r1.isFollowUp, isFalse);
+      expect(r1.items.single.tmdbId, 693134);
+      expect(service.turnCount, 1);
+      expect(service.hasHistory, isTrue);
+      // Detected Spanish query language automatically drove TMDB metadataLanguage -> 'es'
+      expect(tmdbCaptured[0]['language'], 'es');
+      expect(tmdbCaptured[0]['with_genres'], '878');
 
-        // Turn 2 (follow-up sends user1 + model1 + user2 = 3 entries)
-        final r2 = await service.discover(
-          'нет, это я уже видел, за последние пару лет',
-        );
-        expect(receivedContents[1].length, 3);
-        expect(
-          ((receivedContents[1][1] as Map)['parts'] as List).first['text'],
-          contains('Home Alone'),
-        );
-        expect(r2.isDiscovery, isTrue);
-        expect(r2.isFollowUp, isTrue);
-        expect(r2.items.single.tmdbId, 840430);
-        expect(service.turnCount, 2);
+      // Turn 2 (PATCH preserves science_fiction -> TV 10765 and year 2024!)
+      final r2 = await service.discover('Ahora solo series con nota mínima 8');
+      expect(r2.isDiscovery, isTrue);
+      expect(r2.isFollowUp, isTrue);
+      expect(r2.items.single.contentType, MultimediaContentType.series);
+      expect(r2.items.single.tmdbId, 106379);
+      expect(service.turnCount, 2);
+      expect(tmdbCaptured[1]['path'], '/discover/tv');
+      expect(tmdbCaptured[1]['with_genres'], '10765');
+      expect(tmdbCaptured[1]['first_air_date.gte'], '2024-01-01');
+      expect(tmdbCaptured[1]['vote_average.gte'], 8.0);
 
-        // Turn 3 (plain title -> is_discovery: false, preserves history)
-        final r3 = await service.discover('Die Hard');
-        expect(receivedContents[2].length, 5);
-        expect(r3.isDiscovery, isFalse);
-        expect(r3.items, isEmpty);
-        expect(service.turnCount, 2);
+      // clearHistory resets session cleanly
+      service.clearHistory();
+      expect(service.turnCount, 0);
+      expect(service.hasHistory, isFalse);
+      expect(service.lastSummary, isNull);
+    });
 
-        // Turn 4 (new unrelated topic -> resets old history to 1 turn)
-        final r4 = await service.discover('лучшие фильмы про космос');
-        expect(r4.isDiscovery, isTrue);
-        expect(r4.isFollowUp, isFalse);
-        expect(r4.items.single.tmdbId, 157336);
-        expect(service.turnCount, 1);
-        expect(service.history.single.query, 'лучшие фильмы про космос');
+    test('resolves franchiseSearch via TmdbFranchiseExecutor and lazily refreshes cold HDRezka cache only on collectionSearch', () async {
+      var call = 0;
+      final geminiDio = Dio()
+        ..httpClientAdapter = _FakeAdapter((_) {
+          if (call++ == 0) {
+            return _geminiPlan({
+              'schema_version': 1,
+              'intent': 'franchise_search',
+              'target': 'movie',
+              'session_operation': 'new',
+              'detected_query_language': 'ru',
+              'summary': 'Вся серия фильмов «Ёлки»',
+              'clear_fields': <String>[],
+              'entity': {'franchise_name': 'Ёлки'},
+              'filters': <String, Object?>{},
+              'recommendation': <String, Object?>{},
+              'needs_clarification': false,
+            });
+          }
+          return _geminiPlan({
+            'schema_version': 1,
+            'intent': 'collection_search',
+            'target': 'both',
+            'session_operation': 'new',
+            'detected_query_language': 'ru',
+            'summary': 'Новогодняя коллекция HDRezka',
+            'clear_fields': <String>[],
+            'entity': {'collection_query': 'Фильмы про Новый год и Рождество'},
+            'filters': <String, Object?>{},
+            'recommendation': <String, Object?>{},
+            'needs_clarification': false,
+          });
+        });
 
-        // Explicit manual reset
-        service.clearHistory();
-        expect(service.hasHistory, isFalse);
-        expect(service.turnCount, 0);
-      },
-    );
+      final tmdbDio = Dio()
+        ..httpClientAdapter = _FakeAdapter((options) {
+          if (options.path == '/search/collection') {
+            return _json({
+              'results': [
+                {'id': 333001, 'name': 'Ёлки (Коллекция)'},
+              ],
+            });
+          }
+          if (options.path == '/collection/333001') {
+            return _json({
+              'parts': [
+                {'id': 102, 'title': 'Ёлки 2', 'release_date': '2011-12-15'},
+                {'id': 101, 'title': 'Ёлки', 'release_date': '2010-12-16'},
+              ],
+            });
+          }
+          return _json({}, statusCode: 404);
+        });
+
+      final collections = _FakeCollectionsService(const [
+        HdrezkaCollection(
+          id: '137',
+          title: 'Фильмы про Новый год и Рождество',
+          url: 'https://hdrzk.org/collections/137/',
+          coverUrl: 'https://img/137.jpg',
+          count: 1173,
+        ),
+      ]);
+
+      final service = GeminiDiscoveryService(
+        dio: geminiDio,
+        tmdbDio: tmdbDio,
+        collectionsService: collections,
+      );
+
+      // Franchise search -> 0 HDRezka calls!
+      final franchise = await service.discover('Покажи всю серию Ёлки');
+      expect(franchise.isDiscovery, isTrue);
+      expect(franchise.items.map((i) => i.tmdbId).toList(), [101, 102]);
+      expect(collections.fetchCalls, 0);
+
+      // Explicit collectionSearch on cold cache -> refreshes once and returns collection!
+      final colRes = await service.discover('коллекция фильмов про Новый год');
+      expect(colRes.isDiscovery, isTrue);
+      expect(colRes.collections.single.id, '137');
+      expect(collections.fetchCalls, 1);
+    });
+
+    test('handles Gemini outage gracefully without touching normal search or corrupting session', () async {
+      final failingGeminiDio = Dio()
+        ..httpClientAdapter = _FakeAdapter((_) => _json({}, statusCode: 503));
+      final service = GeminiDiscoveryService(
+        dio: failingGeminiDio,
+        tmdbDio: Dio(),
+      );
+
+      final result = await service.discover('recommend comedies');
+      expect(result.isDiscovery, isFalse);
+      expect(result.items, isEmpty);
+      expect(result.errorCode, 'http_503');
+      expect(service.turnCount, 0);
+    });
   });
 }

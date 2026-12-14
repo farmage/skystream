@@ -15,6 +15,7 @@ import '../../../../core/domain/entity/multimedia_item.dart';
 import '../../../../core/network/clearance/clearance.dart';
 import '../../../../core/network/clearance/site_checks.dart';
 import '../../../../core/config/gemini_config.dart';
+import '../../../../core/network/dio_client_provider.dart';
 import '../../../../core/nuvio/data/nuvio_repository.dart';
 import '../../../../core/services/gemini_discovery_service.dart';
 import '../../../../core/services/hdrezka_collections_service.dart';
@@ -596,7 +597,8 @@ Stream<SearchAggregateState> searchAllProviders(
           }
 
           final geminiCollections = provider is GeminiSearcher
-              ? (provider.lastResult?.collections ?? const <HdrezkaCollection>[])
+              ? (provider.lastResult?.collections ??
+                    const <HdrezkaCollection>[])
               : const <HdrezkaCollection>[];
           // Only add to state when there are actual results — empty entries
           // grow the list, force larger List.from() copies in doEmit, and
@@ -799,6 +801,7 @@ final hdrezkaCollectionsServiceProvider = Provider<HdrezkaCollectionsService>((
 final geminiDiscoveryServiceProvider = Provider<GeminiDiscoveryService>((ref) {
   return GeminiDiscoveryService(
     tmdb: ref.read(tmdbServiceProvider),
+    tmdbDio: ref.read(dioClientProvider),
     collectionsService: ref.read(hdrezkaCollectionsServiceProvider),
   );
 });
