@@ -223,6 +223,119 @@ void main() {
       expect(ambiguous.items, isEmpty);
     });
 
+    test(
+      'does NOT auto-resolve a single non-exact collection result (C3.2-01)',
+      () async {
+        final requestedPaths = <String>[];
+        final dio = Dio()
+          ..httpClientAdapter = _FakeTmdbAdapter((options) {
+            requestedPaths.add(options.path);
+            if (options.path == '/search/collection') {
+              // Single partial/unrelated collection — must NOT be blindly accepted
+              return _jsonResponse({
+                'results': [
+                  {'id': 9001, 'name': 'Matrix Animated Shorts Collection'},
+                ],
+              });
+            }
+            if (options.path == '/search/movie') {
+              return _jsonResponse({'results': <Object>[]});
+            }
+            return _jsonResponse({}, statusCode: 404);
+          });
+
+        final result = await TmdbHttpFranchiseExecutor(
+          dio: dio,
+          apiKeyProvider: () => 'test-key',
+        ).execute(franchiseName: 'Matrix', locale: esLocale);
+
+        expect(result.status, DiscoveryExecutionStatus.unresolved);
+        expect(requestedPaths, ['/search/collection', '/search/movie']);
+      },
+    );
+
+    test('rejects unrelated substring matches in inferred fallback (C3.2-02) and handles partial detail vs final collection errors (C3.2-03)', () async {
+      // C3.2-02: "Star" must not match "Darkstar" or "Superstar"
+      final subDio = Dio()
+        ..httpClientAdapter = _FakeTmdbAdapter((options) {
+          if (options.path == '/search/collection') {
+            return _jsonResponse({'results': <Object>[]});
+          }
+          if (options.path == '/search/movie') {
+            return _jsonResponse({
+              'results': [
+                {'id': 401, 'title': 'Darkstar', 'release_date': '2020-01-01'},
+                {'id': 402, 'title': 'Superstar', 'release_date': '2021-01-01'},
+              ],
+            });
+          }
+          return _jsonResponse({'belongs_to_collection': null});
+        });
+      final subRes = await TmdbHttpFranchiseExecutor(
+        dio: subDio,
+        apiKeyProvider: () => 'test-key',
+      ).execute(franchiseName: 'Star', locale: esLocale);
+      expect(subRes.status, DiscoveryExecutionStatus.unresolved);
+
+      // C3.2-03a: one detail lookup fails (HTTP 500), second succeeds with official collection -> success + warning
+      final partialErrDio = Dio()
+        ..httpClientAdapter = _FakeTmdbAdapter((options) {
+          if (options.path == '/search/collection') {
+            return _jsonResponse({'results': <Object>[]});
+          }
+          if (options.path == '/search/movie') {
+            return _jsonResponse({
+              'results': [
+                {'id': 501, 'title': 'Saga 1'},
+                {'id': 502, 'title': 'Saga 2'},
+              ],
+            });
+          }
+          if (options.path == '/movie/501') {
+            return _jsonResponse({}, statusCode: 500);
+          }
+          if (options.path == '/movie/502') {
+            return _jsonResponse({
+              'id': 502,
+              'belongs_to_collection': {'id': 99, 'name': 'Saga Collection'},
+            });
+          }
+          if (options.path == '/collection/99') {
+            return _jsonResponse({
+              'parts': [
+                {'id': 501, 'title': 'Saga 1', 'release_date': '2018-01-01'},
+              ],
+            });
+          }
+          return _jsonResponse({}, statusCode: 404);
+        });
+      final partialOk = await TmdbHttpFranchiseExecutor(
+        dio: partialErrDio,
+        apiKeyProvider: () => 'test-key',
+      ).execute(franchiseName: 'Saga', locale: esLocale);
+      expect(partialOk.status, DiscoveryExecutionStatus.success);
+      expect(partialOk.warnings, contains('fallback_movie_detail_failed:501'));
+
+      // C3.2-03b: final /collection/{id} returns HTTP 502 -> failed
+      final colErrDio = Dio()
+        ..httpClientAdapter = _FakeTmdbAdapter((options) {
+          if (options.path == '/search/collection') {
+            return _jsonResponse({
+              'results': [
+                {'id': 99, 'name': 'Saga Collection'},
+              ],
+            });
+          }
+          return _jsonResponse({}, statusCode: 502);
+        });
+      final colFail = await TmdbHttpFranchiseExecutor(
+        dio: colErrDio,
+        apiKeyProvider: () => 'test-key',
+      ).execute(franchiseName: 'Saga', locale: esLocale);
+      expect(colFail.status, DiscoveryExecutionStatus.failed);
+      expect(colFail.errorCode, 'http_502');
+    });
+
     test('executes bounded /search/movie -> /movie/{id} fallback when /search/collection is empty', () async {
       final detailCalls = <String>[];
       final dio = Dio()

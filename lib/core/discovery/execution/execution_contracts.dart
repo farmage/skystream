@@ -38,7 +38,9 @@ class EntityCandidate {
     this.year,
     this.imageUrl,
     this.rankScore,
-  });
+  }) : assert(id > 0, 'EntityCandidate.id must be positive'),
+       assert(entityType != '', 'EntityCandidate.entityType must be non-empty'),
+       assert(name != '', 'EntityCandidate.name must be non-empty');
 
   @override
   bool operator ==(Object other) {
@@ -75,7 +77,7 @@ class EntityCandidate {
 /// - [EntityResolutionStatus.unresolved]: `null` [resolved] and empty
 ///   [candidates].
 @immutable
-class EntityResolution<T> {
+class EntityResolution<T extends Object> {
   final EntityResolutionStatus status;
   final T? resolved;
   final List<EntityCandidate> candidates;
@@ -134,7 +136,7 @@ class DiscoveryExecutionResult<T> {
   /// official catalog entity (e.g. a franchise lacking a TMDB Collection).
   final bool isInferred;
 
-  const DiscoveryExecutionResult({
+  const DiscoveryExecutionResult._({
     required this.status,
     this.items = const [],
     this.candidates = const [],
@@ -148,7 +150,13 @@ class DiscoveryExecutionResult<T> {
     List<String> warnings = const [],
     bool isInferred = false,
   }) {
-    return DiscoveryExecutionResult(
+    if (items.isEmpty) {
+      throw ArgumentError(
+        'DiscoveryExecutionResult.success requires non-empty items; '
+        'use DiscoveryExecutionResult.empty() instead',
+      );
+    }
+    return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.success,
       items: List.unmodifiable(items),
       warnings: List.unmodifiable(warnings),
@@ -157,7 +165,7 @@ class DiscoveryExecutionResult<T> {
   }
 
   factory DiscoveryExecutionResult.empty({List<String> warnings = const []}) {
-    return DiscoveryExecutionResult(
+    return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.empty,
       warnings: List.unmodifiable(warnings),
     );
@@ -172,7 +180,7 @@ class DiscoveryExecutionResult<T> {
         'DiscoveryExecutionResult.ambiguous requires at least 2 candidates',
       );
     }
-    return DiscoveryExecutionResult(
+    return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.ambiguous,
       candidates: List.unmodifiable(candidates),
       warnings: List.unmodifiable(warnings),
@@ -182,7 +190,7 @@ class DiscoveryExecutionResult<T> {
   factory DiscoveryExecutionResult.unresolved({
     List<String> warnings = const [],
   }) {
-    return DiscoveryExecutionResult(
+    return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.unresolved,
       warnings: List.unmodifiable(warnings),
     );
@@ -193,7 +201,12 @@ class DiscoveryExecutionResult<T> {
     List<String> warnings = const [],
     bool isInferred = false,
   }) {
-    return DiscoveryExecutionResult(
+    if (items.isEmpty) {
+      throw ArgumentError(
+        'DiscoveryExecutionResult.partial requires non-empty items',
+      );
+    }
+    return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.partial,
       items: List.unmodifiable(items),
       warnings: List.unmodifiable(warnings),
@@ -205,10 +218,15 @@ class DiscoveryExecutionResult<T> {
     String errorCode, {
     List<String> warnings = const [],
   }) {
-    return DiscoveryExecutionResult(
+    if (errorCode.trim().isEmpty) {
+      throw ArgumentError(
+        'DiscoveryExecutionResult.failed requires a non-empty errorCode',
+      );
+    }
+    return DiscoveryExecutionResult._(
       status: DiscoveryExecutionStatus.failed,
       warnings: List.unmodifiable(warnings),
-      errorCode: errorCode,
+      errorCode: errorCode.trim(),
     );
   }
 }

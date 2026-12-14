@@ -40,6 +40,7 @@ class TmdbHttpFranchiseExecutor implements TmdbFranchiseExecutor {
     required Dio dio,
     String Function()? apiKeyProvider,
     this.maxFallbackMovieDetails = 4,
+    this.maxInferredItems = 12,
   }) : _dio = Dio(dio.options.copyWith(baseUrl: TmdbConfig.baseUrl)),
        _apiKeyProvider = apiKeyProvider ?? (() => TmdbConfig.apiKey) {
     _dio.httpClientAdapter = dio.httpClientAdapter;
@@ -52,6 +53,9 @@ class TmdbHttpFranchiseExecutor implements TmdbFranchiseExecutor {
   /// Hard upper bound on `/movie/{id}` detail requests during fallback so a
   /// franchise miss never triggers a cascade of network calls on TV.
   final int maxFallbackMovieDetails;
+
+  /// Hard upper bound on items returned by inferred movie-only fallback.
+  final int maxInferredItems;
 
   static final RegExp _punctuationRegex = RegExp(
     r'[^\p{L}\p{N}\s]+',
@@ -268,8 +272,11 @@ class TmdbHttpFranchiseExecutor implements TmdbFranchiseExecutor {
     ];
     final inferredItems = _normalizeAndSortMovieRecords(inferredRaw);
     if (inferredItems.length >= 2) {
+      final capped = inferredItems.length > maxInferredItems
+          ? inferredItems.sublist(0, maxInferredItems)
+          : inferredItems;
       return DiscoveryExecutionResult.partial(
-        inferredItems,
+        capped,
         warnings: [...warnings, 'inferred_franchise_without_tmdb_collection'],
         isInferred: true,
       );
@@ -300,13 +307,11 @@ class TmdbHttpFranchiseExecutor implements TmdbFranchiseExecutor {
     }
 
     if (candidates.isEmpty) return EntityResolution.unresolved();
-    if (candidates.length == 1) {
-      return EntityResolution.resolved(candidates.first);
-    }
 
-    // Disambiguate strictly by exact normalized match (stripping generic
-    // "collection" / "коллекция" / etc. suffix). Only resolve if *exactly one*
-    // candidate matches; otherwise return ambiguous.
+    // C3.2-01: Even a single candidate MUST satisfy an exact normalized match
+    // against `name` or `original_name` (after stripping generic collection
+    // suffixes). A lone non-exact match falls through to bounded movie fallback
+    // instead of being blindly accepted as resolved.
     final normQuery = _normalizeCollectionTitle(query);
     final exactMatches = <EntityCandidate>[
       for (final c in candidates)
@@ -318,6 +323,10 @@ class TmdbHttpFranchiseExecutor implements TmdbFranchiseExecutor {
 
     if (exactMatches.length == 1) {
       return EntityResolution.resolved(exactMatches.single);
+    }
+
+    if (candidates.length == 1) {
+      return EntityResolution.unresolved();
     }
 
     return EntityResolution.ambiguous(candidates);
@@ -387,8 +396,14 @@ class TmdbHttpFranchiseExecutor implements TmdbFranchiseExecutor {
     if (normQuery.length < 2) return false;
     final title = _normalizeName((movie['title'] as String?) ?? '');
     final orig = _normalizeName((movie['original_title'] as String?) ?? '');
-    return (title.isNotEmpty && title.contains(normQuery)) ||
-        (orig.isNotEmpty && orig.contains(normQuery));
+    return _startsWithFranchisePrefix(title, normQuery) ||
+        _startsWithFranchisePrefix(orig, normQuery);
+  }
+
+  static bool _startsWithFranchisePrefix(String candidate, String normQuery) {
+    if (candidate.isEmpty) return false;
+    if (candidate == normQuery) return true;
+    return candidate.startsWith('$normQuery ');
   }
 
   static DateTime? _parseOfficialDate(String raw) {
