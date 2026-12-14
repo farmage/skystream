@@ -265,6 +265,222 @@ void main() {
         expect(result.items, isEmpty);
       },
     );
+    test('C7.5: disambiguates famous exact match via department narrowing + popularity dominance (Christopher Nolan fixture)', () async {
+      final dio = Dio()
+        ..httpClientAdapter = _FakePersonAdapter((options) {
+          if (options.path == '/search/person') {
+            return _json({
+              'results': [
+                {
+                  'id': 525,
+                  'name': 'Christopher Nolan',
+                  'known_for_department': 'Directing',
+                  'popularity': 10.3131,
+                },
+                {
+                  'id': 4066940,
+                  'name': 'Christopher Nolan',
+                  'known_for_department': 'Acting',
+                  'popularity': 0.0902,
+                },
+                {
+                  'id': 6279344,
+                  'name': 'Christopher Nolan',
+                  'known_for_department': 'Directing',
+                  'popularity': 0.0318,
+                },
+                {
+                  'id': 6389343,
+                  'name': 'Christopher Nolan',
+                  'known_for_department': 'Production',
+                  'popularity': 0.0,
+                },
+              ],
+            });
+          }
+          if (options.path == '/person/525/combined_credits') {
+            return _json(sampleCreditsPayload());
+          }
+          return _json({}, statusCode: 404);
+        });
+
+      final exec = TmdbHttpPersonExecutor(
+        dio: dio,
+        apiKeyProvider: () => 'test-key',
+      );
+
+      final directorRes = await exec.execute(
+        personName: 'Christopher Nolan',
+        role: PersonRole.director,
+        target: MediaTarget.movie,
+        locale: locale,
+      );
+      expect(directorRes.status, DiscoveryExecutionStatus.success);
+      expect(directorRes.items.map((i) => i.tmdbId).toList(), [157336, 27205]);
+      final dirMeta =
+          directorRes.metadata['person_resolution'] as Map<String, Object?>;
+      expect(dirMeta['method'], 'department_and_popularity_dominance');
+      expect(dirMeta['exact_candidate_count'], 4);
+      expect(dirMeta['department_candidate_count'], 2);
+      expect(dirMeta['selected_person_id'], 525);
+
+      final anyRes = await exec.execute(
+        personName: 'Christopher Nolan',
+        role: PersonRole.any,
+        target: MediaTarget.movie,
+        locale: locale,
+      );
+      expect(anyRes.status, DiscoveryExecutionStatus.success);
+      final anyMeta =
+          anyRes.metadata['person_resolution'] as Map<String, Object?>;
+      expect(anyMeta['method'], 'popularity_dominance');
+      expect(anyMeta['selected_person_id'], 525);
+    });
+
+    test('C7.5: resolves uniquely by known_for_department when exactly one exact match fits requested role', () async {
+      final dio = Dio()
+        ..httpClientAdapter = _FakePersonAdapter((options) {
+          if (options.path == '/search/person') {
+            return _json({
+              'results': [
+                {
+                  'id': 1001,
+                  'name': 'Alex Rivera',
+                  'known_for_department': 'Acting',
+                  'popularity': 6.0,
+                },
+                {
+                  'id': 1002,
+                  'name': 'Alex Rivera',
+                  'known_for_department': 'Directing',
+                  'popularity': 5.8,
+                },
+              ],
+            });
+          }
+          if (options.path == '/person/1002/combined_credits') {
+            return _json(sampleCreditsPayload());
+          }
+          return _json({}, statusCode: 404);
+        });
+
+      final res =
+          await TmdbHttpPersonExecutor(
+            dio: dio,
+            apiKeyProvider: () => 'test-key',
+          ).execute(
+            personName: 'Alex Rivera',
+            role: PersonRole.director,
+            target: MediaTarget.movie,
+            locale: locale,
+          );
+
+      expect(res.status, DiscoveryExecutionStatus.success);
+      final meta = res.metadata['person_resolution'] as Map<String, Object?>;
+      expect(meta['method'], 'department_unique');
+      expect(meta['selected_person_id'], 1002);
+    });
+
+    test('C7.5-08 & C7.5-09: stays strictly ambiguous for two famous persons (6.5 vs 4.8) and two low-popularity persons (1.8 vs 0.1), and never applies dominance to non-exact matches', () async {
+      // Case A: Two famous persons (ratio 1.35x < 5x) -> ambiguous
+      final famousDio = Dio()
+        ..httpClientAdapter = _FakePersonAdapter(
+          (_) => _json({
+            'results': [
+              {
+                'id': 2001,
+                'name': 'Sam Taylor',
+                'known_for_department': 'Acting',
+                'popularity': 6.5,
+              },
+              {
+                'id': 2002,
+                'name': 'Sam Taylor',
+                'known_for_department': 'Acting',
+                'popularity': 4.8,
+              },
+            ],
+          }),
+        );
+      final famousRes =
+          await TmdbHttpPersonExecutor(
+            dio: famousDio,
+            apiKeyProvider: () => 'k',
+          ).execute(
+            personName: 'Sam Taylor',
+            role: PersonRole.actor,
+            target: MediaTarget.movie,
+            locale: locale,
+          );
+      expect(famousRes.status, DiscoveryExecutionStatus.ambiguous);
+      expect(famousRes.candidates.map((c) => c.department).toList(), [
+        'Acting',
+        'Acting',
+      ]);
+      expect(
+        (famousRes.metadata['person_resolution']
+            as Map<String, Object?>)['method'],
+        'ambiguous',
+      );
+
+      // Case B: Two obscure persons (ratio 18x >= 5x, but top popularity 1.8 < 2.0) -> ambiguous
+      final obscureDio = Dio()
+        ..httpClientAdapter = _FakePersonAdapter(
+          (_) => _json({
+            'results': [
+              {
+                'id': 3001,
+                'name': 'Jordan Lee',
+                'known_for_department': 'Acting',
+                'popularity': 1.8,
+              },
+              {
+                'id': 3002,
+                'name': 'Jordan Lee',
+                'known_for_department': 'Acting',
+                'popularity': 0.1,
+              },
+            ],
+          }),
+        );
+      final obscureRes =
+          await TmdbHttpPersonExecutor(
+            dio: obscureDio,
+            apiKeyProvider: () => 'k',
+          ).execute(
+            personName: 'Jordan Lee',
+            role: PersonRole.actor,
+            target: MediaTarget.movie,
+            locale: locale,
+          );
+      expect(obscureRes.status, DiscoveryExecutionStatus.ambiguous);
+
+      // Non-exact single high-popularity candidate -> still strictly unresolved
+      final nonExactDio = Dio()
+        ..httpClientAdapter = _FakePersonAdapter(
+          (_) => _json({
+            'results': [
+              {
+                'id': 4001,
+                'name': 'Christopher Patrick Nolan',
+                'known_for_department': 'Directing',
+                'popularity': 85.0,
+              },
+            ],
+          }),
+        );
+      final nonExactRes =
+          await TmdbHttpPersonExecutor(
+            dio: nonExactDio,
+            apiKeyProvider: () => 'k',
+          ).execute(
+            personName: 'Christopher Nolan',
+            role: PersonRole.director,
+            target: MediaTarget.movie,
+            locale: locale,
+          );
+      expect(nonExactRes.status, DiscoveryExecutionStatus.unresolved);
+    });
   });
 
   group('TmdbHttpPersonExecutor role, media target, deduplication, and limits', () {

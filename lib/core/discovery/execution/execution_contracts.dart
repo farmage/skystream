@@ -25,6 +25,7 @@ class EntityCandidate {
   final String? originalName;
   final int? year;
   final String? imageUrl;
+  final String? department;
 
   /// Optional numeric ranking attribute kept strictly separate from
   /// [EntityResolutionStatus].
@@ -37,6 +38,7 @@ class EntityCandidate {
     this.originalName,
     this.year,
     this.imageUrl,
+    this.department,
     this.rankScore,
   }) : assert(id > 0, 'EntityCandidate.id must be positive'),
        assert(entityType != '', 'EntityCandidate.entityType must be non-empty'),
@@ -52,6 +54,7 @@ class EntityCandidate {
         other.originalName == originalName &&
         other.year == year &&
         other.imageUrl == imageUrl &&
+        other.department == department &&
         other.rankScore == rankScore;
   }
 
@@ -63,6 +66,7 @@ class EntityCandidate {
     originalName,
     year,
     imageUrl,
+    department,
     rankScore,
   );
 }
