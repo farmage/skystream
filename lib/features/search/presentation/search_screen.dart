@@ -85,6 +85,10 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
       return reopenTextFieldKeyboard(node, event);
     };
 
+    if (GeminiConfig.isConfigured) {
+      unawaited(ref.read(geminiDiscoveryServiceProvider).warmCollectionCache());
+    }
+
     unawaited(
       VoiceSearchService.isAvailable().then((available) {
         if (mounted && available != _voiceSearchAvailable) {

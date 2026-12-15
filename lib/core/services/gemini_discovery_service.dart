@@ -110,6 +110,7 @@ class GeminiDiscoveryService {
     DiscoverySessionManager? sessionManager,
     DiscoveryOrchestrator? orchestrator,
     CollectionCatalogCache? collectionCache,
+    CollectionCatalogSnapshotStore? collectionSnapshotStore,
     CollectionCatalogRefreshService? collectionRefresher,
     Map<String, List<String>> collectionAliases = const {},
     this.maxHistoryTurns = 8,
@@ -121,6 +122,9 @@ class GeminiDiscoveryService {
                 cache: _collectionCache,
                 fetcher: ({CancelToken? cancelToken}) => collectionsService
                     .getAllCollections(cancelToken: cancelToken),
+                snapshotStore:
+                    collectionSnapshotStore ??
+                    const SharedPreferencesCollectionSnapshotStore(),
               )
             : null);
 
@@ -138,6 +142,9 @@ class GeminiDiscoveryService {
             geminiDio: dio,
             tmdbDio: tmdbDio ?? dio ?? Dio(),
             collectionExecutor: _collectionExecutor,
+            collectionCatalogProvider: () =>
+                _collectionCache.snapshot?.collections ??
+                const <HdrezkaCollection>[],
           );
       _sessionManager = DiscoverySessionManager(
         orchestrator: effectiveOrchestrator,
@@ -179,14 +186,14 @@ class GeminiDiscoveryService {
     _lastSummary = null;
   }
 
-  /// Explicitly refreshes the local HDRezka collection cache without blocking
-  /// ordinary search queries.
+  /// Hydrates the persistent HDRezka collection snapshot and refreshes in the
+  /// background if cold or stale (single-flight, never blocks ordinary search).
   Future<CollectionRefreshResult?> warmCollectionCache({
     CancelToken? cancelToken,
   }) async {
     final refresher = _collectionRefresher;
     if (refresher == null) return null;
-    return refresher.refresh(cancelToken: cancelToken);
+    return refresher.warmIfNeeded(cancelToken: cancelToken);
   }
 
   /// Strips an explicit `?`, `ai:`, or `gemini:` prefix if present.
@@ -224,10 +231,18 @@ class GeminiDiscoveryService {
       );
     }
 
+    // Hydrate persistent snapshot locally (strictly zero HDRezka network I/O
+    // during search; network refreshes are exclusively triggered via
+    // warmCollectionCache() at startup / search screen open).
+    final refresher = _collectionRefresher;
+    if (refresher != null && _collectionCache.isCold) {
+      await refresher.hydrateFromStore();
+    }
+
     final effectiveLocale = locale ?? _resolveLocale(language);
     final previousTurns = _sessionManager.turnCount;
 
-    var orchestration = await _sessionManager.runQuery(
+    final orchestration = await _sessionManager.runQuery(
       query: cleanQuery,
       locale: effectiveLocale,
       titleSearchPolicy: explicitPrefix
@@ -235,41 +250,6 @@ class GeminiDiscoveryService {
           : TitleSearchPolicy.delegateToExistingSearch,
       externalCancelToken: cancelToken,
     );
-
-    // If the user explicitly asked for a curated collection while the cache
-    // was cold, perform a single decoupled refresh and re-run cache lookup
-    // (ordinary searches still make zero HDRezka calls).
-    if (orchestration.appliedIntent == SearchIntent.collectionSearch &&
-        orchestration.collections.isEmpty &&
-        orchestration.warnings.contains(
-          CacheOnlyCollectionExecutor.catalogUnavailableWarning,
-        ) &&
-        _collectionRefresher != null) {
-      final refreshed = await _collectionRefresher.refresh(
-        cancelToken: cancelToken,
-      );
-      if (refreshed.succeeded) {
-        final colQuery =
-            orchestration.session.activePlan?.entity.collectionQuery ??
-            cleanQuery;
-        final retry = await _collectionExecutor.execute(
-          query: colQuery,
-          locale: orchestration.session.locale ?? effectiveLocale,
-          cancelToken: cancelToken,
-        );
-        orchestration = DiscoveryOrchestrationResult(
-          status: retry.status,
-          collections: retry.items,
-          candidates: retry.candidates,
-          session: orchestration.session,
-          appliedIntent: orchestration.appliedIntent,
-          summary: orchestration.summary,
-          errorCode: retry.errorCode,
-          warnings: retry.warnings,
-          metadata: retry.metadata,
-        );
-      }
-    }
 
     // Delegated plain title search: let SkyStream's standard providers own it.
     if (orchestration.metadata['delegated_to_existing_search'] == true) {
@@ -337,6 +317,7 @@ class GeminiDiscoveryService {
     required Dio? geminiDio,
     required Dio tmdbDio,
     required CollectionExecutor collectionExecutor,
+    required List<HdrezkaCollection> Function() collectionCatalogProvider,
   }) {
     final discoverExecutor = TmdbHttpDiscoverExecutor(dio: tmdbDio);
     return DefaultDiscoveryOrchestrator(
@@ -350,6 +331,7 @@ class GeminiDiscoveryService {
         discoverFallback: discoverExecutor,
       ),
       collectionExecutor: collectionExecutor,
+      collectionCatalogProvider: collectionCatalogProvider,
     );
   }
 

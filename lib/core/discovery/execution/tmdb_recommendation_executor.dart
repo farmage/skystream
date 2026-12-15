@@ -127,9 +127,11 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
 
     final seeds = plan.recommendation.seedEntities;
 
-    // Seedless recommendation: delegate to Discover if catalog filters exist.
+    // Seedless recommendation: delegate to Discover when catalog filters or
+    // explicit thematic keyword_concepts exist (mood_concepts stay separate).
     if (seeds.isEmpty) {
-      if (!plan.hasAnyFilter) {
+      final hasKeywords = plan.recommendation.keywordConcepts.isNotEmpty;
+      if (!plan.hasAnyFilter && !hasKeywords) {
         return DiscoveryExecutionResult.unresolved(
           warnings: const ['no_seed_entities_or_catalog_filters'],
         );
@@ -140,6 +142,11 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         target: plan.target,
         sessionOperation: plan.sessionOperation,
         filters: plan.filters,
+        recommendation: hasKeywords
+            ? PlanRecommendation(
+                keywordConcepts: plan.recommendation.keywordConcepts,
+              )
+            : PlanRecommendation.empty,
         excludedIds: plan.excludedIds,
       );
       final discoverResult = await _discoverFallback.execute(

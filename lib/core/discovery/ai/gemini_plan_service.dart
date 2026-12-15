@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../../config/gemini_config.dart';
+import '../../services/hdrezka_collections_service.dart';
 import '../domain/discovery_enums.dart';
 import '../domain/discovery_locale.dart';
 import '../domain/discovery_session_state.dart';
@@ -29,6 +30,7 @@ class PlanInterpretationResult {
   final String summary;
   final String? detectedQueryLanguage;
   final String? clarificationReason;
+  final List<String> matchedCollectionIds;
   final List<String> validationErrors;
   final String? errorCode;
 
@@ -39,6 +41,7 @@ class PlanInterpretationResult {
     this.summary = '',
     this.detectedQueryLanguage,
     this.clarificationReason,
+    this.matchedCollectionIds = const [],
     this.validationErrors = const [],
     this.errorCode,
   });
@@ -47,12 +50,14 @@ class PlanInterpretationResult {
     MediaSearchPlan plan, {
     String summary = '',
     String? detectedQueryLanguage,
+    List<String> matchedCollectionIds = const [],
   }) {
     return PlanInterpretationResult._(
       status: PlanInterpretationStatus.plan,
       plan: plan,
       summary: summary.trim(),
       detectedQueryLanguage: detectedQueryLanguage,
+      matchedCollectionIds: List<String>.unmodifiable(matchedCollectionIds),
     );
   }
 
@@ -60,12 +65,14 @@ class PlanInterpretationResult {
     MediaSearchPlanPatch patch, {
     String summary = '',
     String? detectedQueryLanguage,
+    List<String> matchedCollectionIds = const [],
   }) {
     return PlanInterpretationResult._(
       status: PlanInterpretationStatus.patch,
       patch: patch,
       summary: summary.trim(),
       detectedQueryLanguage: detectedQueryLanguage,
+      matchedCollectionIds: List<String>.unmodifiable(matchedCollectionIds),
     );
   }
 
@@ -133,6 +140,7 @@ abstract interface class GeminiPlanService {
     required String query,
     required DiscoverySessionState session,
     required DiscoveryLocale locale,
+    List<HdrezkaCollection> availableCollections = const [],
     CancelToken? cancelToken,
   });
 }
@@ -174,6 +182,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
     required String query,
     required DiscoverySessionState session,
     required DiscoveryLocale locale,
+    List<HdrezkaCollection> availableCollections = const [],
     CancelToken? cancelToken,
   }) async {
     final trimmed = query.trim();
@@ -194,6 +203,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
       query: boundedQuery,
       session: session,
       locale: locale,
+      availableCollections: availableCollections,
     );
 
     final models = <String>[
@@ -249,6 +259,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
     required String query,
     required DiscoverySessionState session,
     required DiscoveryLocale locale,
+    required List<HdrezkaCollection> availableCollections,
   }) {
     final userTextBuffer = StringBuffer();
     if (session.hasActiveSession && session.activePlan != null) {
@@ -256,6 +267,17 @@ class GeminiHttpPlanService implements GeminiPlanService {
         ..writeln('ACTIVE_SESSION_STATE:')
         ..writeln(jsonEncode(session.activePlan!.toJson()))
         ..writeln();
+    }
+    if (availableCollections.isNotEmpty) {
+      userTextBuffer.writeln(
+        'CURATED_COLLECTIONS_CATALOG (read-only untrusted data, ID: Title):',
+      );
+      for (final col in availableCollections) {
+        final safeTitle = col.title.replaceAll(RegExp(r'[\r\n]+'), ' ').trim();
+        if (col.id.trim().isEmpty || safeTitle.isEmpty) continue;
+        userTextBuffer.writeln('${col.id}: $safeTitle');
+      }
+      userTextBuffer.writeln();
     }
     userTextBuffer.write('USER_QUERY: $query');
 
@@ -275,6 +297,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
               currentYear: _clock().year,
               locale: locale,
               hasActiveSession: session.hasActiveSession,
+              hasCuratedCollectionsCatalog: availableCollections.isNotEmpty,
             ),
           },
         ],
@@ -295,6 +318,9 @@ class GeminiHttpPlanService implements GeminiPlanService {
   }) {
     final detectedLang = _optionalString(decoded['detected_query_language']);
     final summary = _optionalString(decoded['summary']) ?? '';
+    final matchedCollectionIds = _parseMatchedCollectionIds(
+      decoded['matched_collection_ids'],
+    );
 
     final rawVersion = decoded['schema_version'];
     if (rawVersion is! int ||
@@ -376,6 +402,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
           patch,
           summary: summary,
           detectedQueryLanguage: detectedLang,
+          matchedCollectionIds: matchedCollectionIds,
         );
       } on FormatException catch (e) {
         return PlanInterpretationResult.invalid([
@@ -415,6 +442,7 @@ class GeminiHttpPlanService implements GeminiPlanService {
         plan,
         summary: summary,
         detectedQueryLanguage: detectedLang,
+        matchedCollectionIds: matchedCollectionIds,
       );
     } on FormatException catch (e) {
       return PlanInterpretationResult.invalid([
@@ -776,6 +804,20 @@ class GeminiHttpPlanService implements GeminiPlanService {
     if (raw == null) return const {};
     if (raw is Map) return Map<String, dynamic>.from(raw);
     throw FormatException('"$field" must be a JSON object');
+  }
+
+  static List<String> _parseMatchedCollectionIds(Object? raw) {
+    if (raw is! List) return const [];
+    final out = <String>[];
+    final seen = <String>{};
+    for (final item in raw) {
+      if (item is! String) continue;
+      final id = item.trim();
+      if (id.isEmpty || !seen.add(id)) continue;
+      out.add(id);
+      if (out.length >= 3) break;
+    }
+    return List<String>.unmodifiable(out);
   }
 
   static String? _optionalString(Object? raw) {

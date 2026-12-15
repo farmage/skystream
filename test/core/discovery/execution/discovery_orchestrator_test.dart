@@ -33,6 +33,7 @@ class _StubPlanService implements GeminiPlanService {
     required String query,
     required DiscoverySessionState session,
     required DiscoveryLocale locale,
+    List<HdrezkaCollection> availableCollections = const [],
     CancelToken? cancelToken,
   }) => handler(
     query: query,
@@ -160,22 +161,38 @@ class _SpyRecExecutor implements TmdbRecommendationExecutor {
 
 class _SpyCollectionExecutor implements CollectionExecutor {
   int calls = 0;
+  int resolveByIdsCalls = 0;
+  static const _sample = HdrezkaCollection(
+    id: '137',
+    title: 'Фильмы про Новый год и Рождество',
+    url: 'https://hdrzk.org/collections/137/',
+    coverUrl: 'https://img/137.jpg',
+    count: 1173,
+  );
+
   @override
   Future<DiscoveryExecutionResult<HdrezkaCollection>> execute({
     required String query,
     required DiscoveryLocale locale,
+    CollectionSearchMode mode = CollectionSearchMode.resolveSingle,
     CancelToken? cancelToken,
   }) async {
     calls++;
-    return DiscoveryExecutionResult.success(const [
-      HdrezkaCollection(
-        id: '137',
-        title: 'Фильмы про Новый год и Рождество',
-        url: 'https://hdrzk.org/collections/137/',
-        coverUrl: 'https://img/137.jpg',
-        count: 1173,
-      ),
-    ]);
+    return DiscoveryExecutionResult.success(const [_sample]);
+  }
+
+  @override
+  DiscoveryExecutionResult<HdrezkaCollection> resolveByIds(
+    List<String> ids, {
+    int maxResults = 3,
+  }) {
+    resolveByIdsCalls++;
+    if (ids.contains('137')) {
+      return DiscoveryExecutionResult.success(const [_sample]);
+    }
+    return DiscoveryExecutionResult.unresolved(
+      warnings: [for (final id in ids) 'unknown_collection_id:$id'],
+    );
   }
 }
 

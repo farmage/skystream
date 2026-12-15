@@ -837,7 +837,7 @@ class MediaSearchPlan {
           errors.add('collection_search requires entity.collection_query');
         }
       case SearchIntent.filterSearch:
-        if (!hasAnyFilter) {
+        if (!hasAnyFilter && recommendation.keywordConcepts.isEmpty) {
           errors.add('filter_search requires at least one filter constraint');
         }
       case SearchIntent.recommendation:

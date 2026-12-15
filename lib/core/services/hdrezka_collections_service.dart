@@ -180,17 +180,23 @@ class HdrezkaCollectionsService {
       final maxPage = parsedFirst.maxPage.clamp(1, _maxCatalogPages);
 
       if (maxPage > 1) {
-        final pageHtmls = await Future.wait([
-          for (var p = 2; p <= maxPage; p++)
-            _fetchHtml(
-              '$baseUrl/collections/page/$p/',
-              baseUrl: baseUrl,
-              cancelToken: cancelToken,
-            ),
-        ]);
-        for (final html in pageHtmls) {
-          if (html == null || html.isEmpty) continue;
-          all.addAll(parseCollectionsCatalogPage(html, baseUrl).collections);
+        // Bounded concurrency (max 2 in-flight page fetches) to avoid burst
+        // pressure against HDRezka mirrors.
+        const maxConcurrency = 2;
+        for (var start = 2; start <= maxPage; start += maxConcurrency) {
+          final end = (start + maxConcurrency - 1).clamp(start, maxPage);
+          final batchHtmls = await Future.wait([
+            for (var p = start; p <= end; p++)
+              _fetchHtml(
+                '$baseUrl/collections/page/$p/',
+                baseUrl: baseUrl,
+                cancelToken: cancelToken,
+              ),
+          ]);
+          for (final html in batchHtmls) {
+            if (html == null || html.isEmpty) continue;
+            all.addAll(parseCollectionsCatalogPage(html, baseUrl).collections);
+          }
         }
       }
 
@@ -224,9 +230,7 @@ class HdrezkaCollectionsService {
     final normalizedDir = collectionUrl.endsWith('/')
         ? collectionUrl
         : '$collectionUrl/';
-    final targetUrl = page <= 1
-        ? normalizedDir
-        : '${normalizedDir}page/$page/';
+    final targetUrl = page <= 1 ? normalizedDir : '${normalizedDir}page/$page/';
 
     final html = await _fetchHtml(
       targetUrl,
@@ -282,7 +286,8 @@ class HdrezkaCollectionsService {
       final coverUrl = _resolveAssetUrl(rawCover, baseUrl);
 
       final numText = (el.querySelector('div.num')?.text ?? '').trim();
-      final count = int.tryParse(numText.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
+      final count =
+          int.tryParse(numText.replaceAll(RegExp(r'[^0-9]'), '')) ?? 0;
 
       collections.add(
         HdrezkaCollection(
@@ -322,7 +327,8 @@ class HdrezkaCollectionsService {
     for (final card in doc.querySelectorAll('div.b-content__inline_item')) {
       final link = card.querySelector('div.b-content__inline_item-link a');
       final rawUrl =
-          (card.attributes['data-url'] ?? link?.attributes['href'] ?? '').trim();
+          (card.attributes['data-url'] ?? link?.attributes['href'] ?? '')
+              .trim();
       final title = (link?.text ?? '').trim();
       if (rawUrl.isEmpty || title.isEmpty) continue;
 

@@ -799,11 +799,15 @@ final hdrezkaCollectionsServiceProvider = Provider<HdrezkaCollectionsService>((
 /// Session-scoped Gemini discovery service that retains multi-turn
 /// conversation history in memory while the app is running.
 final geminiDiscoveryServiceProvider = Provider<GeminiDiscoveryService>((ref) {
-  return GeminiDiscoveryService(
+  final service = GeminiDiscoveryService(
     tmdb: ref.read(tmdbServiceProvider),
     tmdbDio: ref.read(dioClientProvider),
     collectionsService: ref.read(hdrezkaCollectionsServiceProvider),
   );
+  // Non-blocking startup hydration + single-flight background refresh so the
+  // local HDRezka collection snapshot is warm before the first search query.
+  unawaited(service.warmCollectionCache());
+  return service;
 });
 
 @Riverpod(keepAlive: true)

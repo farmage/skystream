@@ -353,7 +353,12 @@ void main() {
       expect(franchise.items.map((i) => i.tmdbId).toList(), [101, 102]);
       expect(collections.fetchCalls, 0);
 
-      // Explicit collectionSearch on cold cache -> refreshes once and returns collection!
+      // Explicit background warmCollectionCache() populates cache once; search
+      // itself never triggers HDRezka network I/O (D1 invariant).
+      final warm = await service.warmCollectionCache();
+      expect(warm?.succeeded, isTrue);
+      expect(collections.fetchCalls, 1);
+
       final colRes = await service.discover('коллекция фильмов про Новый год');
       expect(colRes.isDiscovery, isTrue);
       expect(colRes.collections.single.id, '137');

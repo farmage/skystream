@@ -8,6 +8,7 @@ import '../domain/discovery_locale.dart';
 import '../domain/media_identity.dart';
 import '../domain/media_search_plan.dart';
 import 'execution_contracts.dart';
+import 'tmdb_keyword_resolver.dart';
 
 /// Executes structured catalog filtering via TMDB `/discover/movie` and
 /// `/discover/tv` from a validated [MediaSearchPlan].
@@ -27,9 +28,13 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
   TmdbHttpDiscoverExecutor({
     required Dio dio,
     String Function()? apiKeyProvider,
+    TmdbKeywordResolver? keywordResolver,
     this.maxResults = 40,
   }) : _dio = Dio(dio.options.copyWith(baseUrl: TmdbConfig.baseUrl)),
-       _apiKeyProvider = apiKeyProvider ?? (() => TmdbConfig.apiKey) {
+       _apiKeyProvider = apiKeyProvider ?? (() => TmdbConfig.apiKey),
+       _keywordResolver =
+           keywordResolver ??
+           TmdbHttpKeywordResolver(dio: dio, apiKeyProvider: apiKeyProvider) {
     if (maxResults < 1) {
       throw ArgumentError.value(maxResults, 'maxResults', 'must be >= 1');
     }
@@ -39,6 +44,7 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
 
   final Dio _dio;
   final String Function() _apiKeyProvider;
+  final TmdbKeywordResolver _keywordResolver;
 
   /// Hard upper bound on normalized items returned across catalogs.
   final int maxResults;
@@ -109,6 +115,47 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
     final appliedSorts = <String, String>{};
     var moviePages = 0;
     var tvPages = 0;
+
+    // D1.1 / D1.2: Resolve explicit thematic keyword_concepts via TMDB
+    // /search/keyword (strictly separate from mood_concepts).
+    String? withKeywordsParam;
+    KeywordResolution? keywordResolution;
+    if (plan.recommendation.keywordConcepts.isNotEmpty) {
+      keywordResolution = await _keywordResolver.resolve(
+        queries: plan.recommendation.keywordConcepts,
+        cancelToken: cancelToken,
+      );
+      if (keywordResolution.unresolvedQueries.isNotEmpty) {
+        warnings.add(
+          'unresolved_keywords:${keywordResolution.unresolvedQueries.join(',')}',
+        );
+      }
+      if (keywordResolution.ambiguousQueries.isNotEmpty) {
+        warnings.add(
+          'ambiguous_keywords:${keywordResolution.ambiguousQueries.join(',')}',
+        );
+      }
+      if (keywordResolution.failedQueries.isNotEmpty) {
+        warnings.add(
+          'keyword_lookup_failed:${keywordResolution.failedQueries.join(',')}',
+        );
+      }
+      if (keywordResolution.isEmpty) {
+        if (!plan.hasAnyFilter) {
+          return DiscoveryExecutionResult.unresolved(
+            warnings: warnings,
+            metadata: {
+              if (keywordResolution.unresolvedQueries.isNotEmpty)
+                'unresolved_keywords': keywordResolution.unresolvedQueries,
+              if (keywordResolution.ambiguousQueries.isNotEmpty)
+                'ambiguous_keywords': keywordResolution.ambiguousQueries,
+            },
+          );
+        }
+      } else {
+        withKeywordsParam = keywordResolution.ids.join('|');
+      }
+    }
 
     final targets = switch (plan.target) {
       MediaTarget.movie => const [MediaTarget.movie],
@@ -208,6 +255,7 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
         locale: locale,
         isMovie: isMovie,
         withGenres: withGenresParam,
+        withKeywords: withKeywordsParam,
         sortBy: sortBy,
       );
 
@@ -296,6 +344,14 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
       if (genreSemanticsDegraded) 'genre_semantics_degraded': true,
       if (appliedSorts.isNotEmpty)
         'applied_sort': Map<String, String>.unmodifiable(appliedSorts),
+      if (keywordResolution != null && keywordResolution.keywords.isNotEmpty)
+        'resolved_keyword_ids': keywordResolution.ids,
+      if (keywordResolution != null &&
+          keywordResolution.unresolvedQueries.isNotEmpty)
+        'unresolved_keywords': keywordResolution.unresolvedQueries,
+      if (keywordResolution != null &&
+          keywordResolution.ambiguousQueries.isNotEmpty)
+        'ambiguous_keywords': keywordResolution.ambiguousQueries,
     };
 
     // All requested catalogs were skipped due to unsupported genres -> unresolved.
@@ -358,6 +414,7 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
     required DiscoveryLocale locale,
     required bool isMovie,
     required String? withGenres,
+    required String? withKeywords,
     required String sortBy,
   }) {
     final params = <String, dynamic>{
@@ -370,6 +427,9 @@ class TmdbHttpDiscoverExecutor implements TmdbDiscoverExecutor {
 
     if (withGenres != null && withGenres.isNotEmpty) {
       params['with_genres'] = withGenres;
+    }
+    if (withKeywords != null && withKeywords.isNotEmpty) {
+      params['with_keywords'] = withKeywords;
     }
 
     final dateKey = isMovie ? 'primary_release_date' : 'first_air_date';
