@@ -76,24 +76,16 @@ class BleRemoteMicPreWarmer(
     }
 
     /**
-     * Returns true when a real remote/external capture route is already active
-     * (so `SpeechRecognizer` can bind immediately without waiting).
-     */
-    fun hasActiveRemoteOrExternalMic(): Boolean {
-        val am = audioManager ?: return false
-        val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
-        return inputs.any { it.isSource && isValidRemoteOrExternalMicType(it.type) }
-    }
-
-    /**
      * Returns true when this device requires BLE remote pre-warm before
      * starting `SpeechRecognizer`.
+     *
+     * V1.4-01: On Xiaomi TV Box (`MiTV-AFKR0`), `AUDIO_DEVICE_IN_REMOTE_SUBMIX`
+     * is permanently listed in `AudioManager.getDevices(GET_DEVICES_INPUTS)`
+     * even when capture falls back to dummy `IN_BUILTIN_MIC`. Therefore we
+     * MUST always run a bounded `AudioRecord` probe and verify the actual
+     * `record.routedDevice` instead of trusting `getDevices()`.
      */
-    fun shouldPreWarm(): Boolean {
-        if (!isXiaomiRemoteSubmixQuirkDevice()) return false
-        if (hasActiveRemoteOrExternalMic()) return false
-        return true
-    }
+    fun shouldPreWarm(): Boolean = isXiaomiRemoteSubmixQuirkDevice()
 
     @SuppressLint("MissingPermission")
     fun warmUp(onComplete: (Outcome) -> Unit) {
@@ -103,11 +95,6 @@ class BleRemoteMicPreWarmer(
             val am = audioManager
             if (am == null) {
                 onComplete(Outcome.FAILED)
-                return@runOnMain
-            }
-
-            if (hasActiveRemoteOrExternalMic()) {
-                onComplete(Outcome.READY)
                 return@runOnMain
             }
 
@@ -206,7 +193,11 @@ class BleRemoteMicPreWarmer(
             val timeoutRunnable = Runnable {
                 if (activeRecord !== record) return@Runnable
                 val elapsed = SystemClock.elapsedRealtime() - startedAtMs
-                Log.w(LOG_TAG, "BLE remote mic pre-warm timed out after ${elapsed}ms")
+                val lastRouted = runCatching { record.routedDevice?.type }.getOrNull()
+                Log.w(
+                    LOG_TAG,
+                    "BLE remote mic pre-warm timed out after ${elapsed}ms (routedType=$lastRouted)",
+                )
                 finish(Outcome.TIMEOUT_NO_REMOTE_ROUTE)
             }
             activeTimeoutRunnable = timeoutRunnable

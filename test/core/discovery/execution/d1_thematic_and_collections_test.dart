@@ -667,5 +667,49 @@ void main() {
         expect(res.collections.single.id, '137');
       },
     );
+
+    test('D1-01: preserves verified HDRezka collections as partial even when TMDB returns HTTP 503', () async {
+      final cache = CollectionCatalogCache()..put(catalog);
+      final failingTmdbDio = Dio()
+        ..httpClientAdapter = _FakeHttpAdapter((options) {
+          if (options.path == '/search/keyword') {
+            return _json({
+              'results': [
+                {'id': 252123, 'name': 'new year'},
+              ],
+            });
+          }
+          return _json({
+            'status_message': 'Service Unavailable',
+          }, statusCode: 503);
+        });
+
+      final planService = _CapturingPlanService(
+        (_, _) => PlanInterpretationResult.plan(
+          const MediaSearchPlan(
+            intent: SearchIntent.recommendation,
+            target: MediaTarget.movie,
+            recommendation: PlanRecommendation(keywordConcepts: ['new year']),
+          ),
+          summary: 'Новогодние фильмы',
+          matchedCollectionIds: const ['137', '138'],
+        ),
+      );
+      final orchestrator = buildOrchestrator(
+        tmdbDio: failingTmdbDio,
+        cache: cache,
+        planService: planService,
+      );
+
+      final res = await orchestrator.execute(
+        query: 'Фильмы про Новый год',
+        session: DiscoverySessionState.empty,
+        locale: ruLocale,
+      );
+      expect(res.status, DiscoveryExecutionStatus.partial);
+      expect(res.items, isEmpty);
+      expect(res.collections.map((c) => c.id).toList(), ['137', '138']);
+      expect(res.errorCode, 'http_503');
+    });
   });
 }

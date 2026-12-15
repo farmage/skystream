@@ -271,13 +271,20 @@ class DefaultDiscoveryOrchestrator implements DiscoveryOrchestrator {
         'collection_enrichment': enrichmentResult.metadata,
     };
 
-    // Never drop verified collections when TMDB returns empty/unresolved.
-    final effectiveStatus =
-        enrichedCollections.isNotEmpty &&
-            (execResult.status == DiscoveryExecutionStatus.empty ||
-                execResult.status == DiscoveryExecutionStatus.unresolved)
-        ? DiscoveryExecutionStatus.success
-        : execResult.status;
+    // D1-01: Never drop verified HDRezka collections when TMDB fails, is
+    // empty, or is unresolved (surface partial status on TMDB failure while
+    // keeping errorCode/warnings visible for diagnostics).
+    final DiscoveryExecutionStatus effectiveStatus;
+    if (enrichedCollections.isNotEmpty &&
+        execResult.status == DiscoveryExecutionStatus.failed) {
+      effectiveStatus = DiscoveryExecutionStatus.partial;
+    } else if (enrichedCollections.isNotEmpty &&
+        (execResult.status == DiscoveryExecutionStatus.empty ||
+            execResult.status == DiscoveryExecutionStatus.unresolved)) {
+      effectiveStatus = DiscoveryExecutionStatus.success;
+    } else {
+      effectiveStatus = execResult.status;
+    }
 
     // 4. Commit shown MediaIdentity items only on success/partial; on TMDB
     // error preserve `transitionedSession` so the user's validated filters

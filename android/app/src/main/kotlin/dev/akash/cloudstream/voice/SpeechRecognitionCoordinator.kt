@@ -18,7 +18,6 @@ import androidx.fragment.app.FragmentActivity
 import dev.akash.skystream.BuildConfig
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
-import java.util.Locale
 import java.util.UUID
 
 /**
@@ -264,11 +263,17 @@ class SpeechRecognitionCoordinator(
 
         instance.setRecognitionListener(createListener(sessionId))
 
+        val isKatniss = isKatnissRecognitionService()
         val resolvedLanguages = resolveRecognitionLanguages(config)
+        val katnissAdditional = if (isKatniss) {
+            resolvedLanguages.additionalLanguageTags
+        } else {
+            emptyArray()
+        }
         Log.i(
             LOG_TAG,
-            "startListening primary=${resolvedLanguages.primaryLanguageTag} " +
-                "additional=${resolvedLanguages.additionalLanguageTags.joinToString(",")}",
+            "startListening katniss=$isKatniss primary=${resolvedLanguages.primaryLanguageTag} " +
+                "additional=${katnissAdditional.joinToString(",")}",
         )
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -286,12 +291,13 @@ class SpeechRecognitionCoordinator(
                 resolvedLanguages.primaryLanguageTag,
             )
             putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
-            if (resolvedLanguages.additionalLanguageTags.isNotEmpty()) {
-                // Verified via classes2.dex dexdump of com.google.android.katniss:
-                // Intent.getStringArrayExtra("com.google.recognition.extra.ADDITIONAL_LANGUAGES")
+            if (katnissAdditional.isNotEmpty()) {
+                // V1.4-03: Proprietary Katniss extra — only passed when Katniss
+                // is the active RecognitionService (verified via classes2.dex:
+                // Intent.getStringArrayExtra("com.google.recognition.extra.ADDITIONAL_LANGUAGES")).
                 putExtra(
                     KATNISS_EXTRA_ADDITIONAL_LANGUAGES,
-                    resolvedLanguages.additionalLanguageTags,
+                    katnissAdditional,
                 )
             }
         }
@@ -315,9 +321,9 @@ class SpeechRecognitionCoordinator(
     /**
      * Strictly separates explicit single-language selection from Auto (RU+EN):
      * - Explicit mode (RU / EN / ES / DE / FR): sends only that language tag.
-     * - Auto mode (`languageTag == null`): never collapses to bare system
-     *   `en-US`; configures bilingual `ru-RU` + `en-US` (or `<systemTag>` +
-     *   `en-US` when the system locale is another non-English language).
+     * - V1.4-02 Auto mode (`languageTag == null`): fixed bilingual `ru-RU` +
+     *   `en-US` pair matching the `Auto (RU+EN)` UI label rather than relying
+     *   on `Locale.getDefault()`.
      */
     private fun resolveRecognitionLanguages(
         config: SpeechRecognitionConfig,
@@ -332,21 +338,23 @@ class SpeechRecognitionCoordinator(
             )
         }
 
-        val systemLocale = Locale.getDefault()
-        val systemLang = systemLocale.language.lowercase(Locale.ROOT)
-        val systemTag = systemLocale.toLanguageTag().ifBlank { "en-US" }
-
-        if (systemLang == "en" || systemLang == "ru" || systemLang.isBlank()) {
-            return ResolvedRecognitionLanguages(
-                primaryLanguageTag = "ru-RU",
-                additionalLanguageTags = arrayOf("en-US"),
-            )
-        }
-
         return ResolvedRecognitionLanguages(
-            primaryLanguageTag = systemTag,
+            primaryLanguageTag = "ru-RU",
             additionalLanguageTags = arrayOf("en-US"),
         )
+    }
+
+    private fun isKatnissRecognitionService(): Boolean {
+        val defaultService = runCatching {
+            Settings.Secure.getString(
+                activity.contentResolver,
+                "voice_recognition_service",
+            )
+        }.getOrNull()
+        if (!defaultService.isNullOrBlank()) {
+            return defaultService.startsWith("$KATNISS_PACKAGE/")
+        }
+        return resolveKatnissServiceComponent() != null
     }
 
     private fun createRecognizer(): SpeechRecognizer? {

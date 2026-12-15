@@ -323,7 +323,18 @@ class CollectionCatalogRefreshService {
   }) async {
     final hadPrevious = !_cache.isCold;
     try {
-      final fetched = await _fetcher(cancelToken: cancelToken);
+      final rawFetched = await _fetcher(cancelToken: cancelToken);
+      // D1-03: Validate & deduplicate snapshot entries before updating cache
+      // or persisting to disk (preserve last known good snapshot if invalid).
+      final seenIds = <String>{};
+      final fetched = <HdrezkaCollection>[
+        for (final col in rawFetched)
+          if (col.id.trim().isNotEmpty &&
+              col.title.trim().isNotEmpty &&
+              col.url.trim().isNotEmpty &&
+              seenIds.add(col.id.trim()))
+            col,
+      ];
       if (fetched.isEmpty) {
         return CollectionRefreshResult(
           succeeded: false,
