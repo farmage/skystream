@@ -33,8 +33,9 @@ import java.util.UUID
  * - Never copies raw audio buffers to Flutter (`onBufferReceived` ignored).
  * - Preserves the V1.2.1/V1.3.1 single-slot ready/ACK handshake.
  * - Never auto-bypasses an explicit `RECORD_AUDIO` permission denial.
- * - V1.4.1: Controlled BLE remote mic pre-warm on Xiaomi TV Box so `Listening…`
- *   only activates after the remote capture route is live (no clipped first words).
+ * - V1.4.1b: Zero-conflict BLE remote mic route gate on Xiaomi TV Box
+ *   (`AudioDeviceCallback` + `AudioRecordingCallback` + settle gate) so
+ *   `Listening…` activates only after Katniss's own remote route is live.
  * - V1.4.2: Bilingual Auto (`ru-RU` + `en-US`) via Katniss
  *   `com.google.recognition.extra.ADDITIONAL_LANGUAGES` (`String[]`), kept
  *   strictly separate from explicit single-language selections.
@@ -55,10 +56,13 @@ class SpeechRecognitionCoordinator(
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val preWarmer = BleRemoteMicPreWarmer(activity)
+    private val routeGate = BleRemoteMicRouteGate(activity)
     private var recognizer: SpeechRecognizer? = null
     private var state: VoiceRecognitionState = VoiceRecognitionState.IDLE
     private var activeSessionId: String? = null
+    private var isRouteGated: Boolean = false
+    private var readyForSpeechReceived: Boolean = false
+    private var routeGateConfirmed: Boolean = false
     private var pendingConfigAfterPermission: SpeechRecognitionConfig? = null
     private var pendingVoiceResult: PendingVoiceResult? = null
     private var preferredLanguageTag: String? = null
@@ -215,38 +219,18 @@ class SpeechRecognitionCoordinator(
 
     private fun beginRecognitionSession(config: SpeechRecognitionConfig): Boolean {
         val sessionId = UUID.randomUUID().toString()
-        activeSessionId = sessionId
-        lastRmsEmitMs = 0L
-
-        if (preWarmer.shouldPreWarm()) {
-            updateState(VoiceRecognitionState.CONNECTING)
-            preWarmer.warmUp { outcome ->
-                if (activeSessionId != sessionId) return@warmUp
-                when (outcome) {
-                    BleRemoteMicPreWarmer.Outcome.READY -> {
-                        launchSpeechRecognizer(sessionId, config)
-                    }
-                    BleRemoteMicPreWarmer.Outcome.TIMEOUT_NO_REMOTE_ROUTE -> {
-                        activeSessionId = null
-                        updateState(VoiceRecognitionState.ERROR)
-                        emitError("remote_mic_unavailable")
-                    }
-                    BleRemoteMicPreWarmer.Outcome.FAILED -> {
-                        activeSessionId = null
-                        updateState(VoiceRecognitionState.ERROR)
-                        emitError("audio")
-                    }
-                }
-            }
-            return true
-        }
-
-        return launchSpeechRecognizer(sessionId, config)
+        val gated = routeGate.shouldGateRoute()
+        return launchSpeechRecognizer(
+            sessionId = sessionId,
+            config = config,
+            gated = gated,
+        )
     }
 
     private fun launchSpeechRecognizer(
         sessionId: String,
         config: SpeechRecognitionConfig,
+        gated: Boolean,
     ): Boolean {
         val instance = createRecognizer()
         if (instance == null) {
@@ -259,7 +243,24 @@ class SpeechRecognitionCoordinator(
         recognizer = instance
         activeSessionId = sessionId
         lastRmsEmitMs = 0L
-        updateState(VoiceRecognitionState.STARTING)
+        isRouteGated = gated
+        readyForSpeechReceived = false
+        routeGateConfirmed = !gated
+
+        updateState(
+            if (gated) VoiceRecognitionState.CONNECTING else VoiceRecognitionState.STARTING,
+        )
+
+        if (gated) {
+            routeGate.start { outcome ->
+                if (activeSessionId != sessionId) return@start
+                routeGateConfirmed = true
+                if (readyForSpeechReceived && state == VoiceRecognitionState.CONNECTING) {
+                    Log.i(LOG_TAG, "route gate outcome=$outcome -> transitioning to LISTENING")
+                    updateState(VoiceRecognitionState.LISTENING)
+                }
+            }
+        }
 
         instance.setRecognitionListener(createListener(sessionId))
 
@@ -394,11 +395,20 @@ class SpeechRecognitionCoordinator(
 
             override fun onReadyForSpeech(params: Bundle?) {
                 if (!isCurrentSession()) return
-                updateState(VoiceRecognitionState.LISTENING)
+                readyForSpeechReceived = true
+                if (!isRouteGated || routeGateConfirmed) {
+                    updateState(VoiceRecognitionState.LISTENING)
+                } else {
+                    Log.i(LOG_TAG, "onReadyForSpeech received; holding CONNECTING until remote route is live")
+                }
             }
 
             override fun onBeginningOfSpeech() {
                 if (!isCurrentSession()) return
+                if (state == VoiceRecognitionState.CONNECTING) {
+                    routeGate.cancel()
+                    routeGateConfirmed = true
+                }
                 if (state != VoiceRecognitionState.LISTENING) {
                     updateState(VoiceRecognitionState.LISTENING)
                 }
@@ -460,6 +470,11 @@ class SpeechRecognitionCoordinator(
                 )
                 val text = matches?.firstOrNull()?.trim() ?: return
                 if (text.isNotEmpty()) {
+                    if (state == VoiceRecognitionState.CONNECTING) {
+                        routeGate.cancel()
+                        routeGateConfirmed = true
+                        updateState(VoiceRecognitionState.LISTENING)
+                    }
                     invokeChannel("onVoicePartialResult", mapOf("text" to text))
                 }
             }
@@ -468,7 +483,10 @@ class SpeechRecognitionCoordinator(
         }
 
     private fun teardownRecognizer(cancelFirst: Boolean) {
-        preWarmer.cancel()
+        routeGate.cancel()
+        isRouteGated = false
+        readyForSpeechReceived = false
+        routeGateConfirmed = false
         val current = recognizer
         recognizer = null
         activeSessionId = null

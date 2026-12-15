@@ -199,13 +199,18 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
       }
     }
 
+    final canFallbackToDiscover =
+        plan.hasAnyFilter || plan.recommendation.keywordConcepts.isNotEmpty;
+
     if (resolvedSeeds.isEmpty) {
-      if (seedNetworkFailures == seeds.length) {
+      // Never mask network failures / rate limits.
+      if (seedNetworkFailures > 0) {
         return DiscoveryExecutionResult.failed(
           lastErrorCode ?? 'seed_lookup_failed',
           warnings: warnings,
         );
       }
+      // Never bypass seed disambiguation when ambiguous candidates exist.
       if (allAmbiguousCandidates.length >= 2) {
         return DiscoveryExecutionResult.ambiguous(
           allAmbiguousCandidates,
@@ -216,6 +221,24 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
                 unresolvedSeedTitles,
               ),
           },
+        );
+      }
+      // D1.7b: All seeds unresolved (no network failure, not ambiguous) — when
+      // explicit filters or keyword_concepts exist, delegate strictly to
+      // TmdbDiscoverExecutor while preserving unresolved_seeds + partial status.
+      if (canFallbackToDiscover && unresolvedSeedTitles.isNotEmpty) {
+        return _executeDiscoverFallback(
+          plan: plan,
+          locale: locale,
+          sessionExcludedIds: sessionExcludedIds,
+          resolvedSeeds: const [],
+          unresolvedSeedTitles: unresolvedSeedTitles,
+          priorWarnings: warnings,
+          priorSources: const [],
+          fallbackReason: 'unresolved_seeds',
+          fallbackWarning: 'unresolved_seeds_used_discover_fallback',
+          forcePartialOnItems: true,
+          cancelToken: cancelToken,
         );
       }
       return DiscoveryExecutionResult.unresolved(
@@ -240,6 +263,7 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
     final scoreByKey = <MediaIdentity, double>{};
     final provenanceByKey = <MediaIdentity, List<MediaIdentity>>{};
     var seedEndpointFailures = 0;
+    var anyHitRateLimit = false;
 
     // C4.2-03: Align genre filter semantics strictly with TmdbDiscoverExecutor.
     final movieGenreBatch = plan.filters.genreConcepts.isEmpty
@@ -345,6 +369,7 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
         final code = _dioErrorCode(e);
         lastErrorCode = code;
         hitRateLimit = e.response?.statusCode == 429;
+        if (hitRateLimit) anyHitRateLimit = true;
         warnings.add(
           'recommendations_failed:${resolved.mediaType}:${resolved.tmdbId}:$code',
         );
@@ -385,6 +410,7 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
           }
         } on DioException catch (e) {
           if (CancelToken.isCancel(e)) rethrow;
+          if (e.response?.statusCode == 429) anyHitRateLimit = true;
           warnings.add(
             'similar_fallback_failed:${resolved.mediaType}:${resolved.tmdbId}:${_dioErrorCode(e)}',
           );
@@ -436,6 +462,32 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
     }
 
     if (itemsByKey.isEmpty) {
+      // D1.7a: Seed recommendations + /similar yielded zero items after
+      // applying plan filters (e.g. cross-language/cross-country query like
+      // "like Yolki, but Polish"). Delegate to verified TmdbDiscoverExecutor
+      // ONLY when no network/rate-limit/ambiguous/unsupported-genre blockers
+      // occurred and explicit filters or keyword_concepts exist.
+      final hasBlocker =
+          anyHitRateLimit ||
+          seedNetworkFailures > 0 ||
+          seedEndpointFailures > 0 ||
+          allAmbiguousCandidates.isNotEmpty;
+      if (!hasBlocker && canFallbackToDiscover) {
+        return _executeDiscoverFallback(
+          plan: plan,
+          locale: locale,
+          sessionExcludedIds: sessionExcludedIds,
+          resolvedSeeds: resolvedSeeds,
+          unresolvedSeedTitles: unresolvedSeedTitles,
+          priorWarnings: warnings,
+          priorSources: sourcesUsed.toList(growable: false),
+          fallbackReason: 'seed_recommendations_filtered_empty',
+          fallbackWarning:
+              'seed_recommendations_filtered_empty_used_discover_fallback',
+          forcePartialOnItems: unresolvedSeedTitles.isNotEmpty || genreDegraded,
+          cancelToken: cancelToken,
+        );
+      }
       return DiscoveryExecutionResult.empty(
         warnings: warnings,
         metadata: metadata,
@@ -761,6 +813,117 @@ class TmdbHttpRecommendationExecutor implements TmdbRecommendationExecutor {
     }
 
     return true;
+  }
+
+  Future<DiscoveryExecutionResult<MultimediaItem>> _executeDiscoverFallback({
+    required MediaSearchPlan plan,
+    required DiscoveryLocale locale,
+    required Set<MediaIdentity> sessionExcludedIds,
+    required List<_ResolvedSeed> resolvedSeeds,
+    required List<String> unresolvedSeedTitles,
+    required List<String> priorWarnings,
+    required List<String> priorSources,
+    required String fallbackReason,
+    required String fallbackWarning,
+    required bool forcePartialOnItems,
+    required CancelToken? cancelToken,
+  }) async {
+    final hasKeywords = plan.recommendation.keywordConcepts.isNotEmpty;
+    final combinedExcluded = <MediaIdentity>{
+      ...plan.excludedIds,
+      for (final s in resolvedSeeds) s.identity,
+    };
+    final filterPlan = MediaSearchPlan(
+      schemaVersion: plan.schemaVersion,
+      intent: SearchIntent.filterSearch,
+      target: plan.target,
+      sessionOperation: plan.sessionOperation,
+      filters: plan.filters,
+      recommendation: hasKeywords
+          ? PlanRecommendation(
+              keywordConcepts: plan.recommendation.keywordConcepts,
+            )
+          : PlanRecommendation.empty,
+      excludedIds: combinedExcluded.toList(growable: false),
+    );
+
+    final discoverResult = await _discoverFallback.execute(
+      plan: filterPlan,
+      locale: locale,
+      sessionExcludedIds: sessionExcludedIds,
+      cancelToken: cancelToken,
+    );
+
+    final mergedWarnings = <String>[
+      ...priorWarnings,
+      fallbackWarning,
+      for (final w in discoverResult.warnings)
+        if (!priorWarnings.contains(w)) w,
+    ];
+    final sources = <String>[...priorSources, 'discover_fallback'];
+    final provenanceMap = <String, List<String>>{
+      for (final item in discoverResult.items)
+        if (MediaIdentity.tryFromItem(item) case final id?)
+          id.wireKey: const ['discover_fallback'],
+    };
+
+    final mergedMetadata = <String, Object?>{
+      ...discoverResult.metadata,
+      if (resolvedSeeds.isNotEmpty)
+        'seed_tmdb_ids': List<int>.unmodifiable([
+          for (final s in resolvedSeeds) s.tmdbId,
+        ]),
+      if (unresolvedSeedTitles.isNotEmpty)
+        'unresolved_seeds': List<String>.unmodifiable(unresolvedSeedTitles),
+      'recommendation_sources': List<String>.unmodifiable(sources),
+      'fallback_reason': fallbackReason,
+      if (provenanceMap.isNotEmpty)
+        'item_provenance': Map<String, List<String>>.unmodifiable(
+          provenanceMap,
+        ),
+    };
+
+    return switch (discoverResult.status) {
+      DiscoveryExecutionStatus.success =>
+        forcePartialOnItems
+            ? DiscoveryExecutionResult.partial(
+                discoverResult.items,
+                warnings: mergedWarnings,
+                isInferred: discoverResult.isInferred,
+                metadata: mergedMetadata,
+              )
+            : DiscoveryExecutionResult.success(
+                discoverResult.items,
+                warnings: mergedWarnings,
+                isInferred: discoverResult.isInferred,
+                metadata: mergedMetadata,
+              ),
+      DiscoveryExecutionStatus.partial => DiscoveryExecutionResult.partial(
+        discoverResult.items,
+        warnings: mergedWarnings,
+        isInferred: discoverResult.isInferred,
+        metadata: mergedMetadata,
+      ),
+      DiscoveryExecutionStatus.empty => DiscoveryExecutionResult.empty(
+        warnings: mergedWarnings,
+        metadata: mergedMetadata,
+      ),
+      DiscoveryExecutionStatus.ambiguous => DiscoveryExecutionResult.ambiguous(
+        discoverResult.candidates,
+        warnings: mergedWarnings,
+        metadata: mergedMetadata,
+      ),
+      DiscoveryExecutionStatus.unresolved =>
+        DiscoveryExecutionResult.unresolved(
+          warnings: mergedWarnings,
+          metadata: mergedMetadata,
+        ),
+      DiscoveryExecutionStatus.failed => DiscoveryExecutionResult.failed(
+        discoverResult.errorCode ?? 'discover_fallback_failed',
+        warnings: mergedWarnings,
+        metadata: mergedMetadata,
+      ),
+    };
   }
 
   static DiscoveryExecutionResult<MultimediaItem> _withSourceMetadata(
