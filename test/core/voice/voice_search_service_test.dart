@@ -135,4 +135,34 @@ void main() {
     expect(VoiceSearchService.sessionState.value.phase, VoiceSessionPhase.idle);
     expect(sentCalls.any((c) => c.method == 'cancelVoiceSearch'), isTrue);
   });
+
+  test('connecting phase is visible but NOT listening, and clears stale partial/error state', () async {
+    VoiceSearchService.attach(onResult: (_) {});
+
+    await simulateNative('onVoiceError', {
+      'errorCode': 'remote_mic_unavailable',
+    });
+    expect(
+      VoiceSearchService.sessionState.value.phase,
+      VoiceSessionPhase.error,
+    );
+    expect(
+      VoiceSearchService.sessionState.value.errorCode,
+      'remote_mic_unavailable',
+    );
+
+    await simulateNative('onVoiceStateChanged', {'state': 'connecting'});
+    final connecting = VoiceSearchService.sessionState.value;
+    expect(connecting.phase, VoiceSessionPhase.connecting);
+    expect(connecting.isVisible, isTrue);
+    expect(connecting.isListening, isFalse);
+    expect(connecting.errorCode, isNull);
+    expect(connecting.partialText, isEmpty);
+
+    await simulateNative('onVoiceStateChanged', {'state': 'starting'});
+    expect(VoiceSearchService.sessionState.value.isListening, isFalse);
+
+    await simulateNative('onVoiceStateChanged', {'state': 'listening'});
+    expect(VoiceSearchService.sessionState.value.isListening, isTrue);
+  });
 }

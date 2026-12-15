@@ -1,7 +1,7 @@
 /// Independent voice recognition language preference (decoupled from Android
 /// system locale and TMDB metadata locale).
 enum VoiceInputLanguageMode {
-  systemDefault('auto', 'Auto', null),
+  systemDefault('auto', 'Auto (RU+EN)', null),
   russian('ru', 'RU', 'ru-RU'),
   english('en', 'EN', 'en-US'),
   spanish('es', 'ES', 'es-ES'),
@@ -25,6 +25,7 @@ enum VoiceInputLanguageMode {
 enum VoiceSessionPhase {
   idle,
   permissionRequesting,
+  connecting,
   starting,
   listening,
   processing,
@@ -34,6 +35,8 @@ enum VoiceSessionPhase {
     switch (value) {
       case 'permission_requesting':
         return VoiceSessionPhase.permissionRequesting;
+      case 'connecting':
+        return VoiceSessionPhase.connecting;
       case 'starting':
         return VoiceSessionPhase.starting;
       case 'listening':
@@ -66,13 +69,15 @@ class VoiceSessionState {
   });
 
   bool get isVisible =>
+      phase == VoiceSessionPhase.connecting ||
       phase == VoiceSessionPhase.starting ||
       phase == VoiceSessionPhase.listening ||
       phase == VoiceSessionPhase.processing ||
       phase == VoiceSessionPhase.error;
 
+  /// True only once SpeechRecognizer is actively listening or finalizing
+  /// (never during BLE remote mic pre-warm or startup).
   bool get isListening =>
-      phase == VoiceSessionPhase.starting ||
       phase == VoiceSessionPhase.listening ||
       phase == VoiceSessionPhase.processing;
 

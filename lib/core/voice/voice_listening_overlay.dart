@@ -102,16 +102,20 @@ class _VoiceListeningOverlayState extends State<_VoiceListeningOverlay>
 
   String _headline(VoiceSessionState state) {
     switch (state.phase) {
+      case VoiceSessionPhase.connecting:
+        return 'Connecting microphone…';
       case VoiceSessionPhase.starting:
-        return 'Preparing microphone…';
+        return 'Preparing voice recognition…';
       case VoiceSessionPhase.listening:
         return 'Listening…';
       case VoiceSessionPhase.processing:
-        return 'Understanding…';
+        return 'Processing speech…';
       case VoiceSessionPhase.error:
         switch (state.errorCode) {
           case 'permission_denied':
             return 'Microphone permission denied';
+          case 'remote_mic_unavailable':
+            return 'Remote microphone not ready';
           case 'no_match':
           case 'timeout':
             return 'Didn’t catch that';
@@ -135,6 +139,8 @@ class _VoiceListeningOverlayState extends State<_VoiceListeningOverlay>
       switch (state.errorCode) {
         case 'permission_denied':
           return 'Allow microphone access in Android TV settings, or continue using text search.';
+        case 'remote_mic_unavailable':
+          return 'Could not wake the Bluetooth remote microphone. Press OK to try again.';
         case 'no_match':
         case 'timeout':
           return 'Press OK to speak again, or switch the recognition language below.';
@@ -143,6 +149,12 @@ class _VoiceListeningOverlayState extends State<_VoiceListeningOverlay>
         default:
           return 'Press OK to try again, or Back to close.';
       }
+    }
+    if (state.phase == VoiceSessionPhase.connecting) {
+      return 'Waking up remote microphone — please wait before speaking…';
+    }
+    if (state.phase == VoiceSessionPhase.starting) {
+      return 'Almost ready…';
     }
     if (state.partialText.isNotEmpty) {
       return state.partialText;
@@ -155,9 +167,12 @@ class _VoiceListeningOverlayState extends State<_VoiceListeningOverlay>
     final theme = Theme.of(context);
     final state = widget.state;
     final isError = state.phase == VoiceSessionPhase.error;
+    final isConnecting =
+        state.phase == VoiceSessionPhase.connecting ||
+        state.phase == VoiceSessionPhase.starting;
     final primaryColor = isError
         ? theme.colorScheme.error
-        : theme.colorScheme.primary;
+        : (isConnecting ? const Color(0xFFF59E0B) : theme.colorScheme.primary);
 
     // Normalize rmsDb (-2..10 dB typical on Android) into 0.0..1.0 gracefully.
     final normalizedLevel = ((state.rmsDb + 2.0) / 12.0).clamp(0.0, 1.0);
@@ -259,7 +274,9 @@ class _VoiceListeningOverlayState extends State<_VoiceListeningOverlay>
                                 child: Icon(
                                   isError
                                       ? Icons.mic_off_rounded
-                                      : Icons.mic_rounded,
+                                      : (isConnecting
+                                            ? Icons.bluetooth_searching_rounded
+                                            : Icons.mic_rounded),
                                   size: 34,
                                   color: theme.colorScheme.onPrimary,
                                 ),

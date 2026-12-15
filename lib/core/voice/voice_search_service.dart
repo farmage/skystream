@@ -84,9 +84,10 @@ class VoiceSearchService {
               phase: VoiceSessionPhase.idle,
               languageMode: sessionState.value.languageMode,
             );
-          } else if (phase == VoiceSessionPhase.starting) {
+          } else if (phase == VoiceSessionPhase.connecting ||
+              phase == VoiceSessionPhase.starting) {
             sessionState.value = VoiceSessionState(
-              phase: VoiceSessionPhase.starting,
+              phase: phase,
               languageMode: sessionState.value.languageMode,
             );
           } else {

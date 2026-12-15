@@ -18,6 +18,7 @@ import androidx.fragment.app.FragmentActivity
 import dev.akash.skystream.BuildConfig
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
+import java.util.Locale
 import java.util.UUID
 
 /**
@@ -31,8 +32,13 @@ import java.util.UUID
  * - One fresh [SpeechRecognizer] instance per session; always destroyed on
  *   final result, error, cancel, [onActivityStop], or [dispose].
  * - Never copies raw audio buffers to Flutter (`onBufferReceived` ignored).
- * - Preserves the V1.2.1 ready/ACK handshake for cold-start query delivery.
+ * - Preserves the V1.2.1/V1.3.1 single-slot ready/ACK handshake.
  * - Never auto-bypasses an explicit `RECORD_AUDIO` permission denial.
+ * - V1.4.1: Controlled BLE remote mic pre-warm on Xiaomi TV Box so `Listening…`
+ *   only activates after the remote capture route is live (no clipped first words).
+ * - V1.4.2: Bilingual Auto (`ru-RU` + `en-US`) via Katniss
+ *   `com.google.recognition.extra.ADDITIONAL_LANGUAGES` (`String[]`), kept
+ *   strictly separate from explicit single-language selections.
  */
 class SpeechRecognitionCoordinator(
     private val activity: FragmentActivity,
@@ -44,7 +50,13 @@ class SpeechRecognitionCoordinator(
         val query: String,
     )
 
+    private data class ResolvedRecognitionLanguages(
+        val primaryLanguageTag: String,
+        val additionalLanguageTags: Array<String>,
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val preWarmer = BleRemoteMicPreWarmer(activity)
     private var recognizer: SpeechRecognizer? = null
     private var state: VoiceRecognitionState = VoiceRecognitionState.IDLE
     private var activeSessionId: String? = null
@@ -203,20 +215,61 @@ class SpeechRecognitionCoordinator(
     }
 
     private fun beginRecognitionSession(config: SpeechRecognitionConfig): Boolean {
+        val sessionId = UUID.randomUUID().toString()
+        activeSessionId = sessionId
+        lastRmsEmitMs = 0L
+
+        if (preWarmer.shouldPreWarm()) {
+            updateState(VoiceRecognitionState.CONNECTING)
+            preWarmer.warmUp { outcome ->
+                if (activeSessionId != sessionId) return@warmUp
+                when (outcome) {
+                    BleRemoteMicPreWarmer.Outcome.READY -> {
+                        launchSpeechRecognizer(sessionId, config)
+                    }
+                    BleRemoteMicPreWarmer.Outcome.TIMEOUT_NO_REMOTE_ROUTE -> {
+                        activeSessionId = null
+                        updateState(VoiceRecognitionState.ERROR)
+                        emitError("remote_mic_unavailable")
+                    }
+                    BleRemoteMicPreWarmer.Outcome.FAILED -> {
+                        activeSessionId = null
+                        updateState(VoiceRecognitionState.ERROR)
+                        emitError("audio")
+                    }
+                }
+            }
+            return true
+        }
+
+        return launchSpeechRecognizer(sessionId, config)
+    }
+
+    private fun launchSpeechRecognizer(
+        sessionId: String,
+        config: SpeechRecognitionConfig,
+    ): Boolean {
         val instance = createRecognizer()
         if (instance == null) {
+            activeSessionId = null
             updateState(VoiceRecognitionState.ERROR)
             emitError("unavailable")
             return false
         }
 
-        val sessionId = UUID.randomUUID().toString()
         recognizer = instance
         activeSessionId = sessionId
         lastRmsEmitMs = 0L
         updateState(VoiceRecognitionState.STARTING)
 
         instance.setRecognitionListener(createListener(sessionId))
+
+        val resolvedLanguages = resolveRecognitionLanguages(config)
+        Log.i(
+            LOG_TAG,
+            "startListening primary=${resolvedLanguages.primaryLanguageTag} " +
+                "additional=${resolvedLanguages.additionalLanguageTags.joinToString(",")}",
+        )
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
@@ -227,11 +280,19 @@ class SpeechRecognitionCoordinator(
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, config.maxResults)
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, config.preferOffline)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, activity.packageName)
-            val lang = (config.languageTag ?: preferredLanguageTag)?.trim()?.takeIf { it.isNotEmpty() }
-            if (lang != null) {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang)
-                putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, resolvedLanguages.primaryLanguageTag)
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE,
+                resolvedLanguages.primaryLanguageTag,
+            )
+            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
+            if (resolvedLanguages.additionalLanguageTags.isNotEmpty()) {
+                // Verified via classes2.dex dexdump of com.google.android.katniss:
+                // Intent.getStringArrayExtra("com.google.recognition.extra.ADDITIONAL_LANGUAGES")
+                putExtra(
+                    KATNISS_EXTRA_ADDITIONAL_LANGUAGES,
+                    resolvedLanguages.additionalLanguageTags,
+                )
             }
         }
 
@@ -249,6 +310,43 @@ class SpeechRecognitionCoordinator(
             emitError("start_failed")
             false
         }
+    }
+
+    /**
+     * Strictly separates explicit single-language selection from Auto (RU+EN):
+     * - Explicit mode (RU / EN / ES / DE / FR): sends only that language tag.
+     * - Auto mode (`languageTag == null`): never collapses to bare system
+     *   `en-US`; configures bilingual `ru-RU` + `en-US` (or `<systemTag>` +
+     *   `en-US` when the system locale is another non-English language).
+     */
+    private fun resolveRecognitionLanguages(
+        config: SpeechRecognitionConfig,
+    ): ResolvedRecognitionLanguages {
+        val explicit = (config.languageTag ?: preferredLanguageTag)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (explicit != null) {
+            return ResolvedRecognitionLanguages(
+                primaryLanguageTag = explicit,
+                additionalLanguageTags = emptyArray(),
+            )
+        }
+
+        val systemLocale = Locale.getDefault()
+        val systemLang = systemLocale.language.lowercase(Locale.ROOT)
+        val systemTag = systemLocale.toLanguageTag().ifBlank { "en-US" }
+
+        if (systemLang == "en" || systemLang == "ru" || systemLang.isBlank()) {
+            return ResolvedRecognitionLanguages(
+                primaryLanguageTag = "ru-RU",
+                additionalLanguageTags = arrayOf("en-US"),
+            )
+        }
+
+        return ResolvedRecognitionLanguages(
+            primaryLanguageTag = systemTag,
+            additionalLanguageTags = arrayOf("en-US"),
+        )
     }
 
     private fun createRecognizer(): SpeechRecognizer? {
@@ -362,6 +460,7 @@ class SpeechRecognitionCoordinator(
         }
 
     private fun teardownRecognizer(cancelFirst: Boolean) {
+        preWarmer.cancel()
         val current = recognizer
         recognizer = null
         activeSessionId = null
@@ -417,7 +516,8 @@ class SpeechRecognitionCoordinator(
     }
 
     private fun isActiveState(s: VoiceRecognitionState): Boolean =
-        s == VoiceRecognitionState.STARTING ||
+        s == VoiceRecognitionState.CONNECTING ||
+            s == VoiceRecognitionState.STARTING ||
             s == VoiceRecognitionState.LISTENING ||
             s == VoiceRecognitionState.PROCESSING
 
@@ -441,5 +541,7 @@ class SpeechRecognitionCoordinator(
         private const val KATNISS_PACKAGE = "com.google.android.katniss"
         private const val KATNISS_RECOGNITION_SERVICE =
             "com.google.android.apps.tvsearch.voice.recognition.KatnissRecognitionService"
+        private const val KATNISS_EXTRA_ADDITIONAL_LANGUAGES =
+            "com.google.recognition.extra.ADDITIONAL_LANGUAGES"
     }
 }
