@@ -39,12 +39,14 @@ class ContinueWatchingCard extends ConsumerStatefulWidget {
   final HistoryItem historyItem;
   final double width;
   final bool isLarge;
+  final FocusNode? focusNode;
 
   const ContinueWatchingCard({
     super.key,
     required this.historyItem,
     this.width = 280,
     this.isLarge = false,
+    this.focusNode,
   });
 
   @override
@@ -209,6 +211,7 @@ class _ContinueWatchingCardState extends ConsumerState<ContinueWatchingCard> {
         : null;
 
     return CardsWrapper(
+      focusNode: widget.focusNode,
       onTap: () async {
         if (isLivestream) {
           bool dialogDismissed = false;

@@ -68,6 +68,7 @@ class PlayerStartupView extends StatefulWidget {
     this.onRetry,
     this.onDoubleClick,
     this.isTv = false,
+    this.collapseSources = false,
   });
 
   /// The title's own name - the film, or the series an episode belongs to.
@@ -117,6 +118,7 @@ class PlayerStartupView extends StatefulWidget {
   final VoidCallback? onDoubleClick;
 
   final bool isTv;
+  final bool collapseSources;
 
   /// Identifies row [index], for tests and for anything that has to find a row
   /// on screen.
@@ -135,6 +137,11 @@ class _PlayerStartupViewState extends State<PlayerStartupView> {
   final FocusNode _backFocus = FocusNode(debugLabel: 'player-startup-back');
 
   final GlobalKey<_SourceListState> _list = GlobalKey<_SourceListState>();
+  bool _sourcesExpanded = false;
+
+  bool get _showSources =>
+      widget.rows.isNotEmpty &&
+      (!widget.collapseSources || _sourcesExpanded || widget.failed);
 
   @override
   void initState() {
@@ -247,7 +254,7 @@ class _PlayerStartupViewState extends State<PlayerStartupView> {
           isTv: widget.isTv,
           // Only while nothing else is there to land on: the list takes the
           // remote once it has rows, and Retry once everything has failed.
-          autofocus: widget.rows.isEmpty && !widget.failed && _onTop,
+          autofocus: !_showSources && !widget.failed && _onTop,
           focusNode: _backFocus,
           onPressed: widget.onBack,
         ),
@@ -402,7 +409,14 @@ class _PlayerStartupViewState extends State<PlayerStartupView> {
             ),
           ),
         ],
-        if (widget.rows.isNotEmpty) ...[
+        if (widget.rows.isNotEmpty && !_showSources) ...[
+          const SizedBox(height: 18),
+          CustomButton(
+            onPressed: () => setState(() => _sourcesExpanded = true),
+            child: Text(l10n.sources),
+          ),
+        ],
+        if (_showSources) ...[
           const SizedBox(height: 18),
           Flexible(
             child: _SourceList(

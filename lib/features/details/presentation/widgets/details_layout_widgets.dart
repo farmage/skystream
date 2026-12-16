@@ -135,10 +135,35 @@ class DetailsActionButtons extends HookConsumerWidget {
     );
     final isSingleSeason = seasonMap.keys.length <= 1;
 
-    final playFocusNode = useFocusNode();
+    final playFocusNode = useFocusNode(debugLabel: 'details-play');
     final voiceFocusNode = useFocusNode();
     final isTv = ref.watch(deviceProfileProvider).asData?.value.isTv ?? false;
     final isMobile = context.isMobile;
+    final canPlay =
+        !isSwitchingVariant && (details?.episodes?.isNotEmpty ?? false);
+
+    useEffect(() {
+      if (!isTv || !canPlay) return null;
+
+      // Play is disabled while details load. Once enabled, claim focus only
+      // if it is still parked on this route, rather than taking it from a
+      // control the viewer already reached.
+      void claimParkedFocus() {
+        if (!context.mounted || ModalRoute.of(context)?.isCurrent == false) {
+          return;
+        }
+        final primary = FocusManager.instance.primaryFocus;
+        if (primary is FocusScopeNode &&
+            playFocusNode.ancestors.contains(primary) &&
+            playFocusNode.canRequestFocus) {
+          playFocusNode.requestFocus();
+        }
+      }
+
+      WidgetsBinding.instance.addPostFrameCallback((_) => claimParkedFocus());
+      FocusManager.instance.addListener(claimParkedFocus);
+      return () => FocusManager.instance.removeListener(claimParkedFocus);
+    }, [isTv, canPlay, itemUrl]);
 
     final btnPadding = EdgeInsets.symmetric(
       vertical: isMobile
@@ -184,11 +209,7 @@ class DetailsActionButtons extends HookConsumerWidget {
       isPrimary: true,
       focusNode: playFocusNode,
       autofocus: true,
-      onPressed:
-          (!isSwitchingVariant &&
-              details != null &&
-              details!.episodes != null &&
-              details!.episodes!.isNotEmpty)
+      onPressed: canPlay
           ? () async {
               await ref
                   .read(detailsControllerProvider(itemUrl).notifier)

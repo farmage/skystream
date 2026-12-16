@@ -6,6 +6,9 @@ import 'package:skystream/l10n/generated/app_localizations.dart';
 import 'package:skystream/shared/widgets/cards_wrapper.dart';
 import 'package:skystream/features/home/presentation/delegates/home_search_delegate.dart';
 import 'package:skystream/features/home/presentation/home_provider.dart';
+import 'package:skystream/core/providers/device_info_provider.dart';
+import 'package:skystream/core/router/app_router.dart';
+import 'package:skystream/features/search/presentation/search_entry.dart';
 import 'package:skystream/features/explore/presentation/widgets/hover_border_gradient.dart';
 
 import 'dart:async';
@@ -90,7 +93,15 @@ class DashboardHeaderBar extends ConsumerWidget {
             child: CardsWrapper(
               scaleFactor: 1.01,
               focusNode: searchFocusNode,
-              onTap: () => unawaited(showHomeSearch(context)),
+              onTap: () {
+                if (ref.read(deviceProfileProvider).asData?.value.isTv ==
+                    true) {
+                  ref.read(searchEntryProvider.notifier).open();
+                  const SearchRoute().go(context);
+                } else {
+                  unawaited(showHomeSearch(context));
+                }
+              },
               borderRadius: BorderRadius.circular(LayoutConstants.radiusPill),
               child: Container(
                 height: 38,

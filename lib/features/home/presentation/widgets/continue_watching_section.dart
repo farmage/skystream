@@ -1,3 +1,4 @@
+import 'package:skystream/shared/focus/tv_shelf_focus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -26,9 +27,11 @@ class ContinueWatchingSection extends ConsumerStatefulWidget {
 class _ContinueWatchingSectionState
     extends ConsumerState<ContinueWatchingSection> {
   final ScrollController _scrollController = ScrollController();
+  final FocusNode _firstCard = FocusNode();
 
   @override
   void dispose() {
+    _firstCard.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -42,7 +45,7 @@ class _ContinueWatchingSectionState
     final double width = isLarge ? 360.0 : 280.0;
     final double listHeight = isLarge ? 200.0 : 150.0;
 
-    return Column(
+    final section = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
@@ -120,6 +123,7 @@ class _ContinueWatchingSectionState
                       padding: const EdgeInsets.only(right: spacing),
                       child: ContinueWatchingCard(
                         key: ValueKey(historyItem.item.url),
+                        focusNode: index == 0 ? _firstCard : null,
                         historyItem: historyItem,
                         width: width,
                         isLarge: isLarge,
@@ -132,6 +136,11 @@ class _ContinueWatchingSectionState
           ),
         ),
       ],
+    );
+    return TvShelfFocus(
+      firstCard: _firstCard,
+      scrollController: _scrollController,
+      child: section,
     );
   }
 }

@@ -22,6 +22,7 @@ import '../../explore/presentation/widgets/explore_carousel.dart';
 import '../../explore/presentation/widgets/media_horizontal_list.dart';
 import '../../explore/presentation/view_all_screen.dart';
 import '../../../shared/widgets/desktop_scroll_wrapper.dart';
+import '../../../shared/focus/tv_shelf_focus.dart';
 import '../../../shared/widgets/loading_indicator.dart';
 import '../../../shared/widgets/no_scrollbar_behavior.dart';
 import '../../extensions/providers/extensions_controller.dart';
@@ -344,82 +345,92 @@ class _HomeScreenState extends ConsumerState<HomeScreen>
       HomeError(:final message) => _checkGate(
         _buildErrorState(context, message, ref),
       ),
-      HomeSuccess(:final data) => _withGradientEdgeHint(
-        RefreshIndicator(
-          onRefresh: () async => ref.read(homeDataProvider.notifier).fetch(),
-          child: CustomScrollView(
-            controller: _scrollController,
-            slivers: [
-              if (data.containsKey('Trending'))
-                SliverToBoxAdapter(
-                  child: _buildHeroCarousel(data['Trending']!),
-                )
-              else if (data.isNotEmpty)
-                SliverToBoxAdapter(
-                  child: _buildHeroCarousel(data.values.first),
-                )
-              else if (!isWidescreen)
-                // No carousel — add top padding so content below doesn't
-                // overlap with the transparent app bar (mobile only).
+      HomeSuccess(:final data) => Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        includeSemantics: false,
+        onKeyEvent: ref.watch(deviceProfileProvider).asData?.value.isTv == true
+            ? TvShelfFocus.handleVerticalKey
+            : null,
+        child: _withGradientEdgeHint(
+          RefreshIndicator(
+            onRefresh: () async => ref.read(homeDataProvider.notifier).fetch(),
+            child: CustomScrollView(
+              controller: _scrollController,
+              slivers: [
+                if (data.containsKey('Trending'))
+                  SliverToBoxAdapter(
+                    child: _buildHeroCarousel(data['Trending']!),
+                  )
+                else if (data.isNotEmpty)
+                  SliverToBoxAdapter(
+                    child: _buildHeroCarousel(data.values.first),
+                  )
+                else if (!isWidescreen)
+                  // No carousel — add top padding so content below doesn't
+                  // overlap with the transparent app bar (mobile only).
+                  SliverPadding(
+                    padding: EdgeInsets.only(
+                      top: MediaQuery.of(context).padding.top + kToolbarHeight,
+                    ),
+                  ),
+
+                if (watchHistoryEnabled && history.isNotEmpty)
+                  SliverToBoxAdapter(
+                    child: ContinueWatchingSection(
+                      title: l10n.continueWatching,
+                      items: history.cast<HistoryItem>(),
+                    ),
+                  ),
+
+                if (syncedProgressAsync.asData?.value.isNotEmpty == true)
+                  SliverToBoxAdapter(
+                    child: SyncedProgressSection(
+                      title: 'Synced from Trakt',
+                      items: syncedProgressAsync.asData!.value,
+                      onItemTap: (item) {
+                        // Pre-fill search query and navigate to Search tab
+                        ref.read(searchQueryProvider.notifier).set(item.title);
+                        const SearchRoute().go(context);
+                      },
+                    ),
+                  ),
+
+                SliverList(
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) {
+                      final filteredEntries = data.entries
+                          .where((e) => e.key != 'Trending')
+                          .toList();
+                      if (index >= filteredEntries.length) return null;
+                      final entry = filteredEntries[index];
+                      return MediaHorizontalList(
+                        key: ValueKey(entry.key),
+                        tvShelfNavigation: true,
+                        title: entry.key,
+                        mediaList: entry.value,
+                        category: ViewAllCategory.providerContent,
+                        showViewAll: true,
+                        onTap: (item) {
+                          DetailsRoute($extra: DetailsRouteExtra(item: item))
+                              .push<void>(context);
+                        },
+                        heroTagPrefix: 'home',
+                      );
+                    },
+                    childCount: data.entries
+                        .where((e) => e.key != 'Trending')
+                        .length,
+                  ),
+                ),
+
                 SliverPadding(
                   padding: EdgeInsets.only(
-                    top: MediaQuery.of(context).padding.top + kToolbarHeight,
+                    bottom: LayoutConstants.shellBottomContentPadding(context),
                   ),
                 ),
-
-              if (watchHistoryEnabled && history.isNotEmpty)
-                SliverToBoxAdapter(
-                  child: ContinueWatchingSection(
-                    title: l10n.continueWatching,
-                    items: history.cast<HistoryItem>(),
-                  ),
-                ),
-
-              if (syncedProgressAsync.asData?.value.isNotEmpty == true)
-                SliverToBoxAdapter(
-                  child: SyncedProgressSection(
-                    title: 'Synced from Trakt',
-                    items: syncedProgressAsync.asData!.value,
-                    onItemTap: (item) {
-                      // Pre-fill search query and navigate to Search tab
-                      ref.read(searchQueryProvider.notifier).set(item.title);
-                      const SearchRoute().go(context);
-                    },
-                  ),
-                ),
-
-              SliverList(
-                delegate: SliverChildBuilderDelegate(
-                  (context, index) {
-                    final filteredEntries = data.entries
-                        .where((e) => e.key != 'Trending')
-                        .toList();
-                    if (index >= filteredEntries.length) return null;
-                    final entry = filteredEntries[index];
-                    return MediaHorizontalList(
-                      title: entry.key,
-                      mediaList: entry.value,
-                      category: ViewAllCategory.providerContent,
-                      showViewAll: true,
-                      onTap: (item) {
-                        DetailsRoute($extra: DetailsRouteExtra(item: item))
-                            .push<void>(context);
-                      },
-                      heroTagPrefix: 'home',
-                    );
-                  },
-                  childCount: data.entries
-                      .where((e) => e.key != 'Trending')
-                      .length,
-                ),
-              ),
-
-              SliverPadding(
-                padding: EdgeInsets.only(
-                  bottom: LayoutConstants.shellBottomContentPadding(context),
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

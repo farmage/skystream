@@ -1,3 +1,4 @@
+import 'package:skystream/shared/focus/tv_shelf_focus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -27,9 +28,11 @@ class SyncedProgressSection extends ConsumerStatefulWidget {
 
 class _SyncedProgressSectionState extends ConsumerState<SyncedProgressSection> {
   final ScrollController _scrollController = ScrollController();
+  final FocusNode _firstCard = FocusNode();
 
   @override
   void dispose() {
+    _firstCard.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -42,7 +45,7 @@ class _SyncedProgressSectionState extends ConsumerState<SyncedProgressSection> {
     final double width = isLarge ? 360.0 : 280.0;
     final double listHeight = isLarge ? 200.0 : 150.0;
 
-    return Column(
+    final section = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
@@ -102,6 +105,7 @@ class _SyncedProgressSectionState extends ConsumerState<SyncedProgressSection> {
                     key: ValueKey(
                       '${item.tmdbId}_${item.imdbId}_${item.title}',
                     ),
+                    focusNode: index == 0 ? _firstCard : null,
                     item: item,
                     width: width,
                     isLarge: isLarge,
@@ -113,6 +117,11 @@ class _SyncedProgressSectionState extends ConsumerState<SyncedProgressSection> {
           ),
         ),
       ],
+    );
+    return TvShelfFocus(
+      firstCard: _firstCard,
+      scrollController: _scrollController,
+      child: section,
     );
   }
 }

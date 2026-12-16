@@ -14,6 +14,7 @@ import 'package:skystream/core/network/clearance/clearance_solver.dart';
 import 'package:skystream/core/network/clearance/clearance_store.dart';
 import 'package:skystream/core/network/clearance/site_checks.dart';
 import 'package:skystream/core/network/clearance/site_keys.dart';
+import 'package:skystream/core/providers/device_info_provider.dart';
 import 'package:skystream/features/explore/presentation/delegates/explore_search_delegate.dart';
 import 'package:skystream/features/home/presentation/delegates/home_search_delegate.dart';
 import 'package:skystream/features/search/data/search_history_store.dart';
@@ -135,6 +136,7 @@ void main() {
       List<SkyStreamProvider>? plugins,
       SearchSuggestionController Function()? suggestions,
       bool settle = true,
+      bool isTv = false,
     }) async {
       tester.view.physicalSize = size;
       tester.view.devicePixelRatio = 1.0;
@@ -143,6 +145,10 @@ void main() {
       await tester.pumpWidget(
         ProviderScope(
           overrides: [
+            if (isTv)
+              deviceProfileProvider.overrideWithValue(
+                const AsyncValue.data(DeviceProfile(isTv: true)),
+              ),
             searchHistoryStoreProvider.overrideWithValue(
               _FakeStore(List<String>.from(history)),
             ),
@@ -172,6 +178,44 @@ void main() {
       await tester.tap(find.byType(TextField));
       await pump();
     }
+
+    testWidgets('TV: submission focuses the first result when it arrives', (
+      tester,
+    ) async {
+      final searches = StreamController<SearchAggregateState>();
+      addTearDown(searches.close);
+      searches.add(const SearchAggregateState());
+      await pumpSearch(
+        tester,
+        history: const [],
+        size: const Size(1920, 1080),
+        isTv: true,
+        settle: false,
+        plugins: const [],
+        suggestions: _SlowSuggestions.new,
+        results: searches.stream,
+      );
+      await tester.enterText(find.byType(TextField), 'Dune');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pump();
+      searches.add(
+        SearchAggregateState(
+          results: [
+            ProviderSearchResult(
+              providerId: 'p.a',
+              providerName: 'A',
+              results: [
+                MultimediaItem(title: 'Dune', url: 'u/dune', posterUrl: ''),
+              ],
+            ),
+          ],
+        ),
+      );
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
+      final card = tester.widget<MultimediaCard>(find.byType(MultimediaCard));
+      expect(card.focusNode?.hasPrimaryFocus, isTrue);
+    });
 
     testWidgets('TV: D-pad Down stays with the visible keyboard', (
       tester,

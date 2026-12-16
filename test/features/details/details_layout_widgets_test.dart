@@ -176,6 +176,53 @@ Future<void> _pumpProviderChip(
 }
 
 void main() {
+  testWidgets('TV focuses Play when the episodes finish loading', (
+    tester,
+  ) async {
+    final item = _item(contentType: MultimediaContentType.series);
+    final ready = _item(
+      contentType: MultimediaContentType.series,
+      episodes: [Episode(name: 'Pilot', url: _kUrl, season: 1, episode: 1)],
+    );
+    final details = ValueNotifier<MultimediaItem?>(null);
+    addTearDown(details.dispose);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          historyRepositoryProvider.overrideWithValue(_NoHistory()),
+          downloadedFilesProvider.overrideWith(_FakeDownloadedFiles.new),
+          deviceProfileProvider.overrideWithValue(
+            const AsyncValue.data(DeviceProfile(isTv: true)),
+          ),
+          detailsControllerProvider(_kUrl)
+              .overrideWithValue(DetailsState(item: item, isMovie: false)),
+        ],
+        child: MaterialApp(
+          localizationsDelegates: AppLocalizations.localizationsDelegates,
+          supportedLocales: AppLocalizations.supportedLocales,
+          home: Scaffold(
+            body: ValueListenableBuilder(
+              valueListenable: details,
+              builder: (context, value, _) => DetailsActionButtons(
+                item: item,
+                details: value,
+                itemUrl: _kUrl,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      isNot('details-play'),
+    );
+    details.value = ready;
+    await tester.pumpAndSettle();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'details-play');
+  });
+
   group('DetailsActionButtons download affordance', () {
     testWidgets('a movie whose resolved details carry no episodes still '
         'offers Download', (tester) async {

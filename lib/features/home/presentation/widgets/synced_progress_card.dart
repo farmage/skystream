@@ -16,6 +16,7 @@ class SyncedProgressCard extends ConsumerWidget {
   final double width;
   final bool isLarge;
   final VoidCallback onTap;
+  final FocusNode? focusNode;
 
   const SyncedProgressCard({
     super.key,
@@ -23,11 +24,13 @@ class SyncedProgressCard extends ConsumerWidget {
     required this.width,
     required this.isLarge,
     required this.onTap,
+    this.focusNode,
   });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     return CardsWrapper(
+      focusNode: focusNode,
       onTap: onTap,
       onLongPress: () {
         showModalBottomSheet<void>(

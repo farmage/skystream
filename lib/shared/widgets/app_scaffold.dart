@@ -15,6 +15,7 @@ import 'package:skystream/shared/widgets/app_sidebar.dart';
 import 'package:skystream/l10n/generated/app_localizations.dart';
 
 import '../../features/settings/presentation/general_settings_provider.dart';
+import '../../features/search/presentation/search_entry.dart';
 import 'loading_indicator.dart';
 
 /// The shell's television cursor layer.
@@ -44,6 +45,7 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
   );
   final FocusNode _sidebarVoiceNode = FocusNode(debugLabel: 'sidebar_voice');
   bool _voiceSearchAvailable = false;
+  final _contentFocus = FocusNode(debugLabel: 'shell-content');
 
   @override
   void initState() {
@@ -94,6 +96,7 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
       n.dispose();
     }
     _sidebarVoiceNode.dispose();
+    _contentFocus.dispose();
     super.dispose();
   }
 
@@ -173,6 +176,10 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
   }
 
   void _onItemTapped(int index, BuildContext context) {
+    if (index == _getRouteIndex('/search') &&
+        ref.read(deviceProfileProvider).asData?.value.isTv == true) {
+      ref.read(searchEntryProvider.notifier).open();
+    }
     widget.navigationShell.goBranch(
       index,
       initialLocation: index == widget.navigationShell.currentIndex,
@@ -278,6 +285,12 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
           return PopScope(
             canPop: false,
             onPopInvokedWithResult: (didPop, result) {
+              if (didPop) return;
+              if (profile.isTv && _contentFocus.hasFocus) {
+                _sidebarNodes[widget.navigationShell.currentIndex]
+                    .requestFocus();
+                return;
+              }
               if (isAtDefaultHome) {
                 // Nothing is left to go back to. The shell's own route has
                 // nowhere to pop to, so an unhandled back press is a button
@@ -345,6 +358,7 @@ class _AppScaffoldState extends ConsumerState<AppScaffold> {
                               child: FocusTraversalGroup(
                                 policy: WidgetOrderTraversalPolicy(),
                                 child: Focus(
+                                  focusNode: _contentFocus,
                                   canRequestFocus: false,
                                   skipTraversal: true,
                                   onKeyEvent: _onContentKeyEvent,

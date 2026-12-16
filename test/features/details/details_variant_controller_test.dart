@@ -243,6 +243,60 @@ void main() {
   ];
 
   group('DetailsController variant fixes', () {
+    test('a confirmed voice is restored only for the same title', () async {
+      const firstUrl = 'https://example.test/show';
+      const secondUrl = 'https://example.test/other';
+      final first = MultimediaItem(
+        title: 'First show',
+        url: firstUrl,
+        posterUrl: '',
+        contentType: MultimediaContentType.series,
+        provider: 'com.test.hdrezka',
+        variantTitleId: '42',
+        selectedVariantId: '56',
+        audioVariants: variants,
+        episodes: _makeEpisodes(2, '56'),
+      );
+      final chosen = first.copyWith(
+        selectedVariantId: '110',
+        episodes: _makeEpisodes(2, '110'),
+      );
+      final other = first.copyWith(
+        title: 'Other show',
+        url: secondUrl,
+        variantTitleId: '43',
+      );
+      final storage = _MemoryStorageService();
+      final settings = _SpySettingsRepository(storage);
+      final provider = _VariantFakeProvider({
+        firstUrl: first,
+        variants.last.selectionUrl: chosen,
+        secondUrl: other,
+      });
+      final initial = _createContainer(
+        provider: provider,
+        settingsRepo: settings,
+      );
+      addTearDown(initial.dispose);
+      final firstController = detailsControllerProvider(firstUrl);
+      final firstNotifier = initial.read(firstController.notifier);
+      await firstNotifier.loadDetails(first);
+      expect(initial.read(firstController).hasConfirmedVariant, isFalse);
+      expect(await firstNotifier.selectVariant('110', persist: true), isTrue);
+
+      final reopened = _createContainer(
+        provider: provider,
+        settingsRepo: settings,
+      );
+      addTearDown(reopened.dispose);
+      await reopened.read(firstController.notifier).loadDetails(first);
+      expect(reopened.read(firstController).hasConfirmedVariant, isTrue);
+      expect(reopened.read(firstController).activeVariantId, '110');
+      final otherController = detailsControllerProvider(secondUrl);
+      await reopened.read(otherController.notifier).loadDetails(other);
+      expect(reopened.read(otherController).hasConfirmedVariant, isFalse);
+    });
+
     test(
       'switching from batch 2 of Voice A to shorter Voice B resets/clamps selectedRangeIndex',
       () async {

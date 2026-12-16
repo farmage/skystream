@@ -8,6 +8,7 @@ import 'package:skystream/l10n/generated/app_localizations.dart';
 
 import '../../../../core/utils/layout_constants.dart';
 import '../../../../shared/widgets/cards_wrapper.dart';
+import '../../../../shared/focus/tv_shelf_focus.dart';
 
 import '../../../../core/utils/responsive_breakpoints.dart';
 import '../../../../shared/widgets/multimedia_card.dart';
@@ -23,6 +24,7 @@ class MediaHorizontalList extends StatefulWidget {
   final bool showViewAll;
   final String? heroTagPrefix;
   final VoidCallback? onViewAll;
+  final bool tvShelfNavigation;
 
   const MediaHorizontalList({
     super.key,
@@ -33,6 +35,7 @@ class MediaHorizontalList extends StatefulWidget {
     this.showViewAll = true,
     this.heroTagPrefix,
     this.onViewAll,
+    this.tvShelfNavigation = false,
   });
 
   @override
@@ -41,6 +44,7 @@ class MediaHorizontalList extends StatefulWidget {
 
 class _MediaHorizontalListState extends State<MediaHorizontalList> {
   late ScrollController _scrollController;
+  final FocusNode _firstCard = FocusNode(debugLabel: 'media-shelf-first-card');
   bool _isPortrait = true;
 
   // Cache the aspect ratio for a given URL to prevent layout shifts
@@ -115,6 +119,7 @@ class _MediaHorizontalListState extends State<MediaHorizontalList> {
 
   @override
   void dispose() {
+    _firstCard.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -146,7 +151,7 @@ class _MediaHorizontalListState extends State<MediaHorizontalList> {
     final double imageHeight = cardWidth / (_isPortrait ? (2 / 3) : (16 / 9));
     final double listHeight = imageHeight + 40.0;
 
-    return Column(
+    final section = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         // Header Row
@@ -294,6 +299,7 @@ class _MediaHorizontalListState extends State<MediaHorizontalList> {
                   return Padding(
                     padding: EdgeInsets.only(right: spacing),
                     child: MultimediaCard(
+                      focusNode: index == 0 ? _firstCard : null,
                       imageUrl: imageUrl,
                       title: itemTitle,
                       heroTag: uniqueTag,
@@ -323,6 +329,13 @@ class _MediaHorizontalListState extends State<MediaHorizontalList> {
         ),
       ],
     );
+    return widget.tvShelfNavigation
+        ? TvShelfFocus(
+            firstCard: _firstCard,
+            scrollController: _scrollController,
+            child: section,
+          )
+        : section;
   }
 }
 

@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/config/gemini_config.dart';
+import '../../../core/providers/device_info_provider.dart';
 import '../../../core/extensions/extension_manager.dart';
 import '../../../core/services/gemini_discovery_service.dart';
 import '../../../core/voice/voice_search_service.dart';
@@ -12,6 +13,7 @@ import '../../../core/utils/layout_constants.dart';
 import '../../../core/utils/responsive_breakpoints.dart';
 import 'hdrezka_collection_screen.dart';
 import 'search_history_provider.dart';
+import 'search_entry.dart';
 import 'search_provider.dart';
 import 'search_sources.dart';
 import '../../../l10n/generated/app_localizations.dart';
@@ -52,6 +54,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   /// Opens when the field takes focus or the text changes; closes on submit.
   bool _isPanelOpen = false;
   bool _suppressTextPanelOpen = false;
+  int _lastEditRequest = 0;
+  String? _pendingResultFocus;
 
   @override
   void initState() {
@@ -241,6 +245,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   void _onTextChanged() {
     if (!mounted || _suppressTextPanelOpen) return;
+    _pendingResultFocus = null;
     // Typing always reopens the panel: a user editing a committed query is
     // starting a new search, and wants the recents and suggestions back.
     setState(() => _isPanelOpen = true);
@@ -325,6 +330,29 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     // _onTextChanged reopened the panel as the value above was written; the
     // submit is what closes it, so this has to come after.
     if (mounted) setState(() => _isPanelOpen = false);
+    if (trimmed.isNotEmpty &&
+        ref.read(deviceProfileProvider).asData?.value.isTv == true) {
+      _pendingResultFocus = trimmed;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _focusSubmittedResult(),
+      );
+    }
+  }
+
+  void _focusSubmittedResult() {
+    if (!mounted || _pendingResultFocus == null) return;
+    final primary = FocusManager.instance.primaryFocus;
+    if (ModalRoute.of(context)?.isCurrent == false ||
+        _pendingResultFocus != ref.read(searchQueryProvider) ||
+        primary is! FocusScopeNode ||
+        !_focusNode.ancestors.contains(primary)) {
+      _pendingResultFocus = null;
+      return;
+    }
+    if (_canFocusNow(_firstResultFocusNode)) {
+      _pendingResultFocus = null;
+      _firstResultFocusNode.requestFocus();
+    }
   }
 
   void _fillSuggestion(String suggestion) {
@@ -340,6 +368,19 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final editRequest = ref.watch(searchEntryProvider);
+    if (editRequest != _lastEditRequest) {
+      _lastEditRequest = editRequest;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && ModalRoute.of(context)?.isCurrent != false) {
+          _pendingResultFocus = null;
+          _focusNode.requestFocus();
+          unawaited(
+            SystemChannels.textInput.invokeMethod<void>('TextInput.show'),
+          );
+        }
+      });
+    }
     // Keep the text field synced when a query is committed externally
     // (e.g. Android TV ACTION_SEARCH / voice deep links).
     ref.listen<String>(searchQueryProvider, (_, next) {
@@ -706,6 +747,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
     return searchResultsAsync.when(
       data: (state) {
+        if (_pendingResultFocus != null) {
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => _focusSubmittedResult(),
+          );
+        }
         final hasAnyContent = state.results.any(
           (e) => e.results.isNotEmpty || e.collections.isNotEmpty,
         );
@@ -716,6 +762,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           return const Center(child: AppLoadingIndicator());
         }
 
+        final firstResultIndex = state.results.indexWhere(
+          (entry) => entry.results.isNotEmpty || entry.collections.isNotEmpty,
+        );
         // RepaintBoundary isolates list repaints from the rest of the
         // screen (app bar, background) so each incremental result update
         // only repaints the list — not the entire scaffold.
@@ -762,7 +811,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
                     : null,
                 kind: pResult.kind,
                 source: pResult.source,
-                firstCardFocusNode: index == 0 ? _firstResultFocusNode : null,
+                firstCardFocusNode: index == firstResultIndex
+                    ? _firstResultFocusNode
+                    : null,
               );
             },
           ),

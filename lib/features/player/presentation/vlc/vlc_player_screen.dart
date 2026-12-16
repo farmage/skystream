@@ -5922,6 +5922,8 @@ class _VlcPlayerScreenState extends ConsumerState<VlcPlayerScreen>
       // a television has no window to full-screen.
       onDoubleClick: _fullscreenAvailable ? _toggleFullscreen : null,
       isTv: isTv,
+      collapseSources:
+          isTv && _effectiveSelectionMode == SourceSelectionMode.onDemand,
     );
   }
 
