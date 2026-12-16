@@ -179,43 +179,71 @@ void main() {
       await pump();
     }
 
-    testWidgets('TV: submission focuses the first result when it arrives', (
-      tester,
-    ) async {
-      final searches = StreamController<SearchAggregateState>();
-      addTearDown(searches.close);
-      searches.add(const SearchAggregateState());
-      await pumpSearch(
-        tester,
-        history: const [],
-        size: const Size(1920, 1080),
-        isTv: true,
-        settle: false,
-        plugins: const [],
-        suggestions: _SlowSuggestions.new,
-        results: searches.stream,
-      );
-      await tester.enterText(find.byType(TextField), 'Dune');
-      await tester.testTextInput.receiveAction(TextInputAction.search);
-      await tester.pump();
-      searches.add(
-        SearchAggregateState(
-          results: [
-            ProviderSearchResult(
-              providerId: 'p.a',
-              providerName: 'A',
-              results: [
-                MultimediaItem(title: 'Dune', url: 'u/dune', posterUrl: ''),
-              ],
-            ),
-          ],
-        ),
-      );
-      await tester.pump(const Duration(seconds: 1));
-      await tester.pump();
-      final card = tester.widget<MultimediaCard>(find.byType(MultimediaCard));
-      expect(card.focusNode?.hasPrimaryFocus, isTrue);
-    });
+    testWidgets(
+      'TV: typing or replaying a recent search focuses the first result',
+      (tester) async {
+        final searches = StreamController<SearchAggregateState>();
+        addTearDown(searches.close);
+        searches.add(const SearchAggregateState());
+        await pumpSearch(
+          tester,
+          history: const ['Dune'],
+          size: const Size(1920, 1080),
+          isTv: true,
+          settle: false,
+          plugins: const [],
+          suggestions: _SlowSuggestions.new,
+          results: searches.stream,
+        );
+        await tester.enterText(find.byType(TextField), 'Dune');
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pump();
+        searches.add(
+          SearchAggregateState(
+            results: [
+              ProviderSearchResult(
+                providerId: 'p.a',
+                providerName: 'A',
+                results: [
+                  for (var index = 0; index < 20; index++)
+                    MultimediaItem(
+                      title: 'Dune $index',
+                      url: 'u/dune/$index',
+                      posterUrl: '',
+                    ),
+                ],
+              ),
+            ],
+          ),
+        );
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        MultimediaCard firstCard() =>
+            tester.widget<MultimediaCard>(find.byType(MultimediaCard).first);
+        expect(firstCard().focusNode?.hasPrimaryFocus, isTrue);
+
+        final shelf = tester.widget<ListView>(
+          find.byWidgetPredicate(
+            (widget) =>
+                widget is ListView && widget.scrollDirection == Axis.horizontal,
+          ),
+        );
+        await tester.tap(find.byType(TextField));
+        await tester.pump(const Duration(seconds: 1));
+        shelf.controller!.jumpTo(shelf.controller!.position.maxScrollExtent);
+        await tester.pump();
+        expect(firstCard().title, isNot('Dune 0'));
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump(const Duration(seconds: 1));
+        expect(focusedRowText(tester), 'Dune');
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pump(const Duration(seconds: 1));
+        await tester.pump();
+        expect(firstCard().title, 'Dune 0');
+        expect(firstCard().focusNode?.hasPrimaryFocus, isTrue);
+        await tester.pump(const Duration(seconds: 1));
+      },
+    );
 
     testWidgets('TV: D-pad Down stays with the visible keyboard', (
       tester,

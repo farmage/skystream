@@ -56,6 +56,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
   bool _suppressTextPanelOpen = false;
   int _lastEditRequest = 0;
   String? _pendingResultFocus;
+  int _resultsRevision = 0;
 
   @override
   void initState() {
@@ -316,6 +317,16 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   void _submitSearch(String val) {
     final trimmed = val.trim();
+    final handOffFocus =
+        trimmed.isNotEmpty &&
+        ref.read(deviceProfileProvider).asData?.value.isTv == true;
+    if (handOffFocus) {
+      // Park focus before closing the suggestion panel. The submitting
+      // control may be a history row, not the keyboard's text field.
+      FocusScope.of(context).requestScopeFocus();
+    } else {
+      _focusNode.unfocus();
+    }
     _controller.value = TextEditingValue(
       text: trimmed,
       selection: TextSelection.collapsed(offset: trimmed.length),
@@ -325,14 +336,16 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     unawaited(ref.read(searchHistoryProvider.notifier).add(trimmed));
     ref.read(searchSuggestionControllerProvider.notifier).clear();
     ref.read(searchQueryProvider.notifier).set(trimmed);
-    // Dismiss keyboard after submitting, just like YouTube / browser.
-    _focusNode.unfocus();
     // _onTextChanged reopened the panel as the value above was written; the
     // submit is what closes it, so this has to come after.
-    if (mounted) setState(() => _isPanelOpen = false);
-    if (trimmed.isNotEmpty &&
-        ref.read(deviceProfileProvider).asData?.value.isTv == true) {
-      _pendingResultFocus = trimmed;
+    setState(() {
+      _isPanelOpen = false;
+      _pendingResultFocus = handOffFocus ? trimmed : null;
+      // Recreate the result list and its shelves on explicit submission,
+      // including when the query stayed the same.
+      if (handOffFocus) _resultsRevision++;
+    });
+    if (handOffFocus) {
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _focusSubmittedResult(),
       );
@@ -770,6 +783,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         // only repaints the list — not the entire scaffold.
         return RepaintBoundary(
           child: ListView.builder(
+            key: ValueKey(_resultsRevision),
             padding: EdgeInsets.only(
               bottom: LayoutConstants.shellBottomContentPadding(context),
             ),
