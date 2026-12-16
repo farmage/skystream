@@ -7,6 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:html/parser.dart' as html_parser;
 
 import '../config/tmdb_config.dart';
+import '../storage/extension_repository.dart';
+import 'hdrezka_collections_service.dart';
 import '../domain/entity/multimedia_item.dart';
 
 class ActorCareerSection {
@@ -155,12 +157,16 @@ class ActorDetailsService {
 
   final Dio _dio;
   final Dio _tmdbDio;
+  final String Function() _cookieResolver;
   final LinkedHashMap<String, ActorProfile> _cache =
       LinkedHashMap<String, ActorProfile>();
   final Map<String, Future<ActorProfile>> _inFlight = {};
 
-  ActorDetailsService(Dio baseDio)
-    : _dio = Dio(
+  static String _emptyCookie() => '';
+
+  ActorDetailsService(Dio baseDio, {String Function()? cookieResolver})
+    : _cookieResolver = cookieResolver ?? _emptyCookie,
+      _dio = Dio(
         baseDio.options.copyWith(
           connectTimeout: const Duration(seconds: 10),
           receiveTimeout: const Duration(seconds: 12),
@@ -247,22 +253,48 @@ class ActorDetailsService {
     final match = _hdrezkaPersonPattern.firstMatch(url);
     final origin = match?.group(1) ?? Uri.parse(url).origin;
 
-    final response = await _dio.get<String>(
+    Map<String, String> buildHeaders(bool useAppHeaders) {
+      final headers = <String, String>{
+        'User-Agent': _mobileUserAgent,
+        'Accept':
+            'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Referer': '$origin/',
+      };
+      if (useAppHeaders) {
+        headers['X-Hdrezka-Android-App'] = '1';
+        headers['X-Hdrezka-Android-App-Version'] = '2.2.5';
+      }
+      final cookie = _cookieResolver().trim();
+      if (cookie.isNotEmpty) {
+        headers['Cookie'] = cookie;
+      }
+      return headers;
+    }
+
+    final useApp = HdrezkaCollectionsService.shouldUseAppHeaders(origin);
+    var response = await _dio.get<String>(
       url,
       options: Options(
         responseType: ResponseType.plain,
-        headers: {
-          'User-Agent': _mobileUserAgent,
-          'Accept':
-              'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          'Accept-Language': 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7',
-          'Referer': '$origin/',
-          'X-Hdrezka-Android-App': '1',
-          'X-Hdrezka-Android-App-Version': '2.2.5',
-        },
+        headers: buildHeaders(useApp),
         validateStatus: (status) => status != null && status < 500,
       ),
     );
+    if (response.statusCode == 403) {
+      final retry = await _dio.get<String>(
+        url,
+        options: Options(
+          responseType: ResponseType.plain,
+          headers: buildHeaders(!useApp),
+          validateStatus: (status) => status != null && status < 500,
+        ),
+      );
+      if (retry.statusCode != 403) {
+        HdrezkaCollectionsService.rememberAppHeaderMode(origin, !useApp);
+        response = retry;
+      }
+    }
 
     if (response.statusCode != 200 ||
         response.data == null ||
@@ -717,7 +749,24 @@ class ActorDetailsService {
 }
 
 final actorDetailsServiceProvider = Provider<ActorDetailsService>((ref) {
-  return ActorDetailsService(Dio());
+  return ActorDetailsService(
+    Dio(),
+    cookieResolver: () {
+      try {
+        final extRepo = ref.read(extensionRepositoryProvider);
+        return HdrezkaCollectionsService.resolveCookieFromStorage(
+          extRepo.getExtensionData(
+            '${HdrezkaCollectionsService.hdrezkaProviderId}:cookie',
+          ),
+          extRepo.getExtensionData(
+            '${HdrezkaCollectionsService.hdrezkaProviderId}:session_cache',
+          ),
+        );
+      } catch (_) {
+        return '';
+      }
+    },
+  );
 });
 
 final actorDetailsProvider = FutureProvider.autoDispose

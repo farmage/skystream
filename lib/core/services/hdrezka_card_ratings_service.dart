@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../domain/entity/multimedia_item.dart';
+import '../storage/extension_repository.dart';
+import 'hdrezka_collections_service.dart';
 
 class HdrezkaCardRatingsTarget {
   final String origin;
@@ -67,6 +69,7 @@ class HdrezkaCardRatingsService {
   final Dio _dio;
   final QuickContentFetcher? _fetcher;
   final Duration _pacing;
+  final String Function() _cookieResolver;
 
   final LinkedHashMap<String, CardRatings> _cache =
       LinkedHashMap<String, CardRatings>();
@@ -75,10 +78,13 @@ class HdrezkaCardRatingsService {
   final Queue<Completer<void>> _waiters = Queue<Completer<void>>();
   int _activeRequests = 0;
 
+  static String _emptyCookie() => '';
+
   HdrezkaCardRatingsService({
     Dio? dio,
     QuickContentFetcher? fetcher,
     Duration? pacing,
+    String Function()? cookieResolver,
   }) : _dio =
            dio ??
            Dio(
@@ -90,7 +96,8 @@ class HdrezkaCardRatingsService {
              ),
            ),
        _fetcher = fetcher,
-       _pacing = pacing ?? _requestPacing;
+       _pacing = pacing ?? _requestPacing,
+       _cookieResolver = cookieResolver ?? _emptyCookie;
 
   /// Extracts mirror origin and numeric film ID from an HDRezka item URL,
   /// or returns `null` if [url] is not an HDRezka title URL.
@@ -172,22 +179,53 @@ class HdrezkaCardRatingsService {
     }
   }
 
+  Map<String, String> _buildHeaders(
+    HdrezkaCardRatingsTarget target, {
+    required bool useAppHeaders,
+  }) {
+    final headers = <String, String>{
+      'User-Agent': _mobileUserAgent,
+      'X-Requested-With': 'XMLHttpRequest',
+      'Origin': target.origin,
+      'Referer': '${target.origin}/',
+    };
+    if (useAppHeaders) {
+      headers['X-Hdrezka-Android-App'] = '1';
+      headers['X-Hdrezka-Android-App-Version'] = '2.2.5';
+    }
+    final cookie = _cookieResolver().trim();
+    if (cookie.isNotEmpty) {
+      headers['Cookie'] = cookie;
+    }
+    return headers;
+  }
+
   Future<String?> _fetchViaDio(HdrezkaCardRatingsTarget target) async {
-    final response = await _dio.post<String>(
-      '${target.origin}/engine/ajax/quick_content.php',
-      data: 'id=${Uri.encodeQueryComponent(target.filmId)}&is_touch=1',
+    final url = '${target.origin}/engine/ajax/quick_content.php';
+    final data = 'id=${Uri.encodeQueryComponent(target.filmId)}&is_touch=1';
+    final useApp = HdrezkaCollectionsService.shouldUseAppHeaders(target.origin);
+    var response = await _dio.post<String>(
+      url,
+      data: data,
       options: Options(
         contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
-        headers: {
-          'User-Agent': _mobileUserAgent,
-          'X-Hdrezka-Android-App': '1',
-          'X-Hdrezka-Android-App-Version': '2.2.5',
-          'X-Requested-With': 'XMLHttpRequest',
-          'Origin': target.origin,
-          'Referer': '${target.origin}/',
-        },
+        headers: _buildHeaders(target, useAppHeaders: useApp),
       ),
     );
+    if (response.statusCode == 403) {
+      final retry = await _dio.post<String>(
+        url,
+        data: data,
+        options: Options(
+          contentType: 'application/x-www-form-urlencoded; charset=UTF-8',
+          headers: _buildHeaders(target, useAppHeaders: !useApp),
+        ),
+      );
+      if (retry.statusCode != 403) {
+        HdrezkaCollectionsService.rememberAppHeaderMode(target.origin, !useApp);
+        response = retry;
+      }
+    }
     if (response.statusCode != 200) return null;
     return response.data;
   }
@@ -223,7 +261,23 @@ class HdrezkaCardRatingsService {
 final hdrezkaCardRatingsServiceProvider = Provider<HdrezkaCardRatingsService>((
   ref,
 ) {
-  return HdrezkaCardRatingsService();
+  return HdrezkaCardRatingsService(
+    cookieResolver: () {
+      try {
+        final extRepo = ref.read(extensionRepositoryProvider);
+        return HdrezkaCollectionsService.resolveCookieFromStorage(
+          extRepo.getExtensionData(
+            '${HdrezkaCollectionsService.hdrezkaProviderId}:cookie',
+          ),
+          extRepo.getExtensionData(
+            '${HdrezkaCollectionsService.hdrezkaProviderId}:session_cache',
+          ),
+        );
+      } catch (_) {
+        return '';
+      }
+    },
+  );
 });
 
 final hdrezkaCardRatingsProvider =

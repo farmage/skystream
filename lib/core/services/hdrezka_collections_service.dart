@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -44,7 +45,7 @@ class HdrezkaCollectionPage {
 /// and loads paginated title lists for any selected collection using whichever
 /// HDRezka mirror the user configured in the HDRezka extension settings.
 class HdrezkaCollectionsService {
-  static const String defaultBaseUrl = 'https://hdrzk.org';
+  static const String defaultBaseUrl = 'https://rezka.si';
   static const String hdrezkaProviderId = 'com.hdrezka.skystream';
   static const Duration _cacheTtl = Duration(hours: 6);
   static const int _maxCatalogPages = 15;
@@ -104,14 +105,65 @@ class HdrezkaCollectionsService {
     return '${uri.scheme}://${uri.host}$portPart';
   }
 
-  Map<String, String> _buildHeaders(String baseUrl) {
+  static final RegExp _personalMirrorPattern = RegExp(
+    r'^https?://([^/]+\.)?rezka\.(si|fi)(?:[:/]|$)',
+    caseSensitive: false,
+  );
+  static final Map<String, bool> _mirrorAppHeaderMode = <String, bool>{};
+
+  /// Returns whether requests to [baseUrl] should include the legacy
+  /// `X-Hdrezka-Android-App` headers. Personal pre-auth mirrors (`rezka.si`,
+  /// `rezka.fi`) reject those headers with HTTP 403, whereas legacy mirrors
+  /// (`hdrzk.org`) require them.
+  static bool shouldUseAppHeaders(String baseUrl) {
+    final normalized = normalizeBaseUrl(baseUrl);
+    final cached = _mirrorAppHeaderMode[normalized];
+    if (cached != null) return cached;
+    return !_personalMirrorPattern.hasMatch(normalized);
+  }
+
+  /// Caches the verified app-header mode for [baseUrl] after a 403 fallback.
+  static void rememberAppHeaderMode(String baseUrl, bool useAppHeaders) {
+    _mirrorAppHeaderMode[normalizeBaseUrl(baseUrl)] = useAppHeaders;
+  }
+
+  @visibleForTesting
+  static void clearAppHeaderModeCache() {
+    _mirrorAppHeaderMode.clear();
+  }
+
+  /// Resolves an HDRezka Cookie header from either the manual `:cookie` pref
+  /// or the plugin's `:session_cache` JSON blob.
+  static String resolveCookieFromStorage(
+    String? manualCookie,
+    String? sessionCacheRaw,
+  ) {
+    final manual = (manualCookie ?? '').trim();
+    if (manual.isNotEmpty) return manual;
+    final raw = (sessionCacheRaw ?? '').trim();
+    if (raw.isEmpty) return '';
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map && decoded['cookie'] is String) {
+        return (decoded['cookie'] as String).trim();
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  Map<String, String> _buildHeaders(
+    String baseUrl, {
+    required bool useAppHeaders,
+  }) {
     final headers = <String, String>{
       'User-Agent': _mobileUserAgent,
-      'X-Hdrezka-Android-App': '1',
-      'X-Hdrezka-Android-App-Version': '2.2.5',
       'Referer': '$baseUrl/',
       'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
     };
+    if (useAppHeaders) {
+      headers['X-Hdrezka-Android-App'] = '1';
+      headers['X-Hdrezka-Android-App-Version'] = '2.2.5';
+    }
     final cookie = _cookieResolver().trim();
     if (cookie.isNotEmpty) {
       headers['Cookie'] = cookie;
@@ -249,11 +301,25 @@ class HdrezkaCollectionsService {
     required String baseUrl,
     CancelToken? cancelToken,
   }) async {
-    final response = await _dio.get<String>(
+    final useApp = shouldUseAppHeaders(baseUrl);
+    var response = await _dio.get<String>(
       url,
-      options: Options(headers: _buildHeaders(baseUrl)),
+      options: Options(headers: _buildHeaders(baseUrl, useAppHeaders: useApp)),
       cancelToken: cancelToken,
     );
+    if (response.statusCode == 403) {
+      final retry = await _dio.get<String>(
+        url,
+        options: Options(
+          headers: _buildHeaders(baseUrl, useAppHeaders: !useApp),
+        ),
+        cancelToken: cancelToken,
+      );
+      if (retry.statusCode != 403) {
+        rememberAppHeaderMode(baseUrl, !useApp);
+        response = retry;
+      }
+    }
     final status = response.statusCode ?? 0;
     if (status < 200 || status >= 300) {
       talker.warning('HdrezkaCollections: HTTP $status for $url');

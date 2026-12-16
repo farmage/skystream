@@ -169,5 +169,64 @@ void main() {
       expect(requestedUrls.length, 2);
       expect(requestedUrls.last, 'https://mirror-b.test/collections/');
     });
+
+    test('defaults to rezka.si, omits app headers on personal mirrors, and falls back on 403', () async {
+      HdrezkaCollectionsService.clearAppHeaderModeCache();
+      expect(HdrezkaCollectionsService.defaultBaseUrl, 'https://rezka.si');
+      expect(HdrezkaCollectionsService.shouldUseAppHeaders('https://rezka.si'), isFalse);
+      expect(HdrezkaCollectionsService.shouldUseAppHeaders('https://rezka.fi'), isFalse);
+      expect(HdrezkaCollectionsService.shouldUseAppHeaders('https://hdrzk.org'), isTrue);
+
+      final seenAppHeaders = <Object?>[];
+      final dio = Dio(
+        BaseOptions(
+          responseType: ResponseType.plain,
+          validateStatus: (s) => s != null && s < 500,
+        ),
+      )..httpClientAdapter = _FakeHtmlAdapter((options) {
+        seenAppHeaders.add(options.headers['X-Hdrezka-Android-App']);
+        if (options.headers['X-Hdrezka-Android-App'] != null) {
+          return ResponseBody.fromString('', 403);
+        }
+        return ResponseBody.fromString(
+          '''
+          <div class="b-content__collections_item" data-url="/collections/137-christmas/">
+            <img class="cover" src="https://img/137.jpg" />
+            <div class="num">1170</div>
+            <div class="title-layer"><a class="title" href="/collections/137-christmas/">Рождество</a></div>
+          </div>
+          ''',
+          200,
+          headers: {
+            Headers.contentTypeHeader: ['text/html; charset=utf-8'],
+          },
+        );
+      });
+
+      final service = HdrezkaCollectionsService(
+        baseUrlResolver: () => 'https://unknown-personal.test',
+        cookieResolver: () => HdrezkaCollectionsService.resolveCookieFromStorage(
+          '',
+          '{"cookie":"dle_user_id=1; dle_password=abc"}',
+        ),
+        dio: dio,
+      );
+
+      final items = await service.getAllCollections();
+      expect(items.single.id, '137');
+      expect(seenAppHeaders, ['1', null]);
+      expect(
+        HdrezkaCollectionsService.shouldUseAppHeaders('https://unknown-personal.test'),
+        isFalse,
+      );
+      expect(
+        HdrezkaCollectionsService.resolveCookieFromStorage(
+          'manual=1',
+          '{"cookie":"cached=2"}',
+        ),
+        'manual=1',
+      );
+      HdrezkaCollectionsService.clearAppHeaderModeCache();
+    });
   });
 }

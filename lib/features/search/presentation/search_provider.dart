@@ -783,12 +783,15 @@ final hdrezkaCollectionsServiceProvider = Provider<HdrezkaCollectionsService>((
     },
     cookieResolver: () {
       try {
-        return ref
-                .read(extensionRepositoryProvider)
-                .getExtensionData(
-                  '${HdrezkaCollectionsService.hdrezkaProviderId}:cookie',
-                ) ??
-            '';
+        final extRepo = ref.read(extensionRepositoryProvider);
+        return HdrezkaCollectionsService.resolveCookieFromStorage(
+          extRepo.getExtensionData(
+            '${HdrezkaCollectionsService.hdrezkaProviderId}:cookie',
+          ),
+          extRepo.getExtensionData(
+            '${HdrezkaCollectionsService.hdrezkaProviderId}:session_cache',
+          ),
+        );
       } catch (_) {
         return '';
       }
