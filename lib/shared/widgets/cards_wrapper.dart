@@ -203,7 +203,7 @@ class _CardsWrapperState extends State<CardsWrapper>
     widget.onFocusChange?.call(hasFocus);
     if (hasFocus) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
+        if (!mounted || !_node.hasPrimaryFocus) return;
         final ro = context.findRenderObject();
         if (ro is! RenderBox || !ro.hasSize || !ro.attached) return;
         const duration = Duration(milliseconds: 380);

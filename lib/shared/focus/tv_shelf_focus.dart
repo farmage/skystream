@@ -50,7 +50,9 @@ class TvShelfFocus extends StatelessWidget {
 
     final node = target.firstCard;
     if (node.parent != null) {
-      FocusTraversalPolicy.defaultTraversalRequestFocusCallback(node);
+      // CardsWrapper reveals the shelf with an animated scroll on focus.
+      // Flutter's default traversal callback also scrolls, immediately.
+      node.requestFocus();
     } else if (target.scrollController.hasClients) {
       // The first card may have been recycled after horizontally browsing
       // this shelf. Bring it back before requesting focus.
@@ -59,7 +61,7 @@ class TvShelfFocus extends StatelessWidget {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (FocusManager.instance.primaryFocus == primary &&
             node.parent != null) {
-          FocusTraversalPolicy.defaultTraversalRequestFocusCallback(node);
+          node.requestFocus();
         }
       });
     } else {
